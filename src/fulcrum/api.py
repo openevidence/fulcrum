@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
-from .quantize import _cpu_worker_budget, TreeNode, QuantizedManifold, build_quantized_manifold, effective_depth, project_leaf_values_streaming
+from .quantize import _cpu_worker_budget, TreeNode, QuantizedManifold, build_quantized_manifold, effective_depth, project_leaf_values_streaming, reproject_onto_manifold
 from .gauge import compute_heat_trace_weights, stage1_cauchy_donor_offsets, _cauchy_mode_batch
 from .glmm import build_design_matrix
 from .wfr import normal_bundle_macro_wfr_pullback
@@ -403,50 +403,57 @@ def fit_arrays(
     nuis_cols = [j for j in range(X.shape[1]) if j not in tset]
     X0 = X[:, nuis_cols]
 
-    # 1. Initial quantization; both sides of the contrast with the same sequencing depth and numbers of cells
-    qm = build_quantized_manifold(Z, donor_labels, device=device)
+    # 1. Deterministic label-blind quantization T_0; equal-depth & equal-cell-count matching for all q >= 1 count contrasts
+    qm0 = build_quantized_manifold(Z, donor_labels, device=device)
+    qm = qm0
     _is_nc, _nc_reason = _detect_non_count_matrix(X_expr)
-    counted = X_expr is not None and not _is_nc and len(target_cols) == 1
+    counted_depth = X_expr is not None and not _is_nc
+    counted_state = counted_depth and len(target_cols) == 1
     if _is_nc and not test_intrinsic:
         warnings.warn(f"Abundance is compared without bringing the donors to the same sequencing depth, because the {_nc_reason}.", UserWarning, stacklevel=2)
-    elif X_expr is not None and not _is_nc and len(target_cols) >= 2:
+    elif counted_depth and test_intrinsic and len(target_cols) >= 2:
         warnings.warn(
-            "Equal-depth thinning and the hierarchical count expression test apply to 1-DOF contrasts; "
-            "multi-DOF omnibus contrasts test abundance without depth thinning and use the linear expression fallback.",
+            "Equal-depth thinning applies to all q >= 1 count contrasts; "
+            "the hierarchical count expression test applies to 1-DOF contrasts, so multi-DOF omnibus contrasts use the linear expression fallback.",
             UserWarning,
             stacklevel=2,
         )
     fewer, test, looks = None, None, 1
-    if counted:
+    if counted_depth:
         X_expr = in_rows(X_expr)
-        x = X[:, target_cols[0]].astype(np.float64)
-        fewer = both_sides_alike(np.asarray(Z), X_expr, qm.donor_codes, qm.cell_leaf_hard, x, within_blocks(x, X0, blocks_aligned), seed, _cpu_worker_budget())
+        x_depth = X[:, target_cols[0]].astype(np.float64) if len(target_cols) == 1 else X[:, target_cols].astype(np.float64)
+        fewer = both_sides_alike(np.asarray(Z), X_expr, qm0.donor_codes, qm0.cell_leaf_hard, x_depth, within_blocks(x_depth, X0, blocks_aligned), seed, _cpu_worker_budget())
         looks = 1 if fewer is None else LOOKS
-        if test_intrinsic:                                           # other values than counts, and contrasts with several degrees of freedom, have a linear test
-            test = StateTest(X_expr, qm.donor_codes, X, target_cols[0], strata=batch_strata, sample_blocks=blocks_aligned, alpha=float(alpha), seed=seed, looks=looks)
-    _n_align_blocks = len(np.unique(blocks_aligned)) if blocks_aligned is not None else len(qm.donor_names)
+        if counted_state and test_intrinsic:
+            test = StateTest(X_expr, qm0.donor_codes, X, target_cols[0], strata=batch_strata, sample_blocks=blocks_aligned, alpha=float(alpha), seed=seed, looks=looks)
+    _n_align_blocks = len(np.unique(blocks_aligned)) if blocks_aligned is not None else len(qm0.donor_names)
     counts, looked = X_expr, []
-    for look in reversed(range(looks)):                              # molecules and cells are left out at random, each time others: the populations of the last look are reported, with what all find
+    for look in reversed(range(looks)):                              # exchangeable equal-depth looks projected onto the fixed deterministic tree T_0
         labels, stay, stand = donor_labels, slice(None), slice(None)
         if fewer is not None:
-            Z, counts, stay, stand = fewer(look)                     # for each cell that goes one that stays stands
+            Z_k, counts, stay, stand = fewer(look)                   # for each cell that goes one that stays stands
             labels = donor_labels[stay]
-            qm = build_quantized_manifold(Z, labels, device=device)
+            qm = reproject_onto_manifold(Z_k, qm0, qm0.donor_codes[stay], device=device)
+        else:
+            Z_k = Z
         v_tilde, eigvals_L, eigvecs_L, tau_comp = compute_heat_trace_weights(
             qm.gram_leaves, qm.leaf_masses, qm.n_eff_donor, C_leaf=qm.C_leaf, donor_counts=qm.donor_counts
         )
 
         # 2. Smooth Stratum-Coupled Leave-One-Sample/Block-Out Macro-WFR Pullback
-        Z_work = Z
+        Z_work = Z_k
         birth_idx = np.zeros(len(labels), dtype=np.float64)
         normal_disp = np.zeros(len(labels), dtype=np.float64)
         did_align = False
         if align == "auto" and len(qm.leaf_masses) >= 2 and _n_align_blocks >= 2:
             Z_work, birth_idx, normal_disp = normal_bundle_macro_wfr_pullback(
-                Z, qm, eigvals_L, eigvecs_L, tau_comp, batch_strata=batch_strata, sample_blocks=blocks_aligned, device=device
+                Z_k, qm, eigvals_L, eigvecs_L, tau_comp, batch_strata=batch_strata, sample_blocks=blocks_aligned, device=device
             )
             did_align = True
-            qm = build_quantized_manifold(Z_work, labels, device=device)
+            if fewer is not None:
+                qm = reproject_onto_manifold(Z_work, qm0, qm0.donor_codes[stay], device=device)
+            else:
+                qm = build_quantized_manifold(Z_work, labels, device=device)
             v_tilde, eigvals_L, eigvecs_L, tau_comp = compute_heat_trace_weights(
                 qm.gram_leaves, qm.leaf_masses, qm.n_eff_donor, C_leaf=qm.C_leaf, donor_counts=qm.donor_counts
             )
@@ -578,7 +585,7 @@ def fit_arrays(
         states = test.result(seen, qm, found["state_p"][0])
     elif test_intrinsic and X_expr is not None and not intrinsic_skipped_nc:
         intr_res = test_intrinsic_state_shift(
-            Z_work, X_expr, qm, X, target_cols, batch_strata, target_is_cat,
+            Z_work[stand], X_expr, qm, X, target_cols, batch_strata, target_is_cat,
             alpha=alpha, n_draws=n_draws, seed=seed, device=device, sample_blocks=blocks_aligned, exposure_norm=exposure_norm, expression_source=expression_source,
         )
 

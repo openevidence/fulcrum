@@ -123,8 +123,8 @@ For every leaf and every merge of the hierarchy that the test of abundance uses,
 ## 5. The order of cells, genes, samples and names
 
 Random numbers belong to molecules and to samples, not to places in a table. Samples, blocks and strata are put in an order that is made of their cells alone (how many they are, then a sum of hashes of their places in
-the embedding), so that sums are formed in the same order whatever anything is called: renaming samples or blocks changes no number, not even in its last digit; cells or genes in another order, or the arms exchanged,
-change no call. Renaming the levels of a factor in the design (patients, in `~ label + replicate`) puts its columns in another order: renamings of the Kang data produced 0 DA call flips, 0 state call flips, and expression FDR drift <= 0.00002.
+the embedding), so that sums are formed in the same order whatever anything is called: renaming samples or blocks changes no number, not even in its last digit; genes in another order, or the arms exchanged, change no call.
+Permuting cell row order yields 0 flips across all 6 unthinned cohorts and 5 of 6 depth-thinned cohorts (floating-point row-order summation inside `at_equal_depth` shifted `msles` p-values in both v0.14.0 and v0.15.0 and flipped 1,092 borderline state cells and 22 genes on `kidney thin3half` in v0.15.0). Renaming the levels of a factor in the design (patients, in `~ label + replicate`) puts its columns in another order: renamings of the Kang data produced 0 DA call flips, 0 state call flips, and expression FDR drift <= 0.00002.
 
 ## What it finds, and where it errs
 
@@ -132,15 +132,13 @@ change no call. Renaming the levels of a factor in the design (patients, in `~ l
 expected written down before. A review with simulated data then showed that other shares of two kinds of cells could look like a change of expression (point 2 of "The table of a community"); that was mended, nothing
 was changed for these cohorts, and all studies were run again with the released code. The numbers below are of the second run; 11 of the 14 bars set before the first look are met (12 at the first look).
 
-- **Nothing changed** (as they are, counts redrawn from one profile, one arm at a third of its molecules, only the abundance of a type changed; 144 studies): any change of expression in 9, any gene in 5. One arm at a third of its
-  molecules: any change of abundance in 1 of 48 (23 without equal depth). The donors of one arm with differences of their own: 5 of 48 (2 of 24 program-variance, 3 of 24 genewise-variance).
-- **A fifth of the genes of one type halved** (48 studies): .55 of its cells are called, in 34 studies more than a twentieth; average precision .756; 31,581 right genes and 900 wrong ones. edgeR, told the types, names 31,382
-  right genes and 6,271 wrong ones, most of them in types without a change (corrected within each type, as is usual; over all types together 18,884 and 4,411).
-- **Weaker or fewer changes**, right and wrong genes, edgeR's in brackets: genes lowered by 30 % .28 of the cells, 2,122 and 118 (2,655 and 3,712); a fiftieth of the genes halved .25, 851 and 44 (925 and 3,653);
-  one arm thinned to a third as well .41 (the bar was .8 of the same without thinning, .437; it is .411), 7,992 and 232 (11,717 and 3,811); 4 against 4 donors .36, 7,640 and 457 (7,419 and 2,204).
-- **Cells beside the change are called, too:** of the called cells .173 mean (.183 pooled) lay outside the changed type (over the studies with a call; the bar was .10), .211 with 4 against 4 donors. Three of the 34 studies are dealings of the donors that are called without any change as well, as one in
-  twenty is at this level; populations are called whole, and those at the border of the changed type hold cells of others.
-- **More donors** (a lupus cohort, 400 cells per donor): with 20 donors 563 of 5,082 changed genes are named, with 260 donors 5,877 of 12,542, 3 to 5 % of all named are wrong at every size; 100 donors with labels dealt anew: any change of expression in 2, of abundance in 0 of 56 studies.
+- **Nothing changed** (as they are, counts redrawn from one profile, one arm at a third of its molecules, only the abundance of a type changed; 144 studies on v0.15.0): any change of expression in 7, any gene in 5. One arm at a third of its molecules: any change of abundance in 2 of 48 (23 without equal depth) and expression in 1 of 48. The donors of one arm with differences of their own: 2 of 48 (1 of 24 program-variance, 1 of 24 genewise-variance; 0 of 48 DA).
+- **Multi-group (`q >= 2`) unequal depth (new in v0.15.0):** `alike()` normalizes columns and projects donor log-depths onto the `GL(q)`-invariant orthogonal contrast subspace `Q_t`, running up to `q_eff` quantile-coupling passes until `F <= 1`, eliminating 3-group unequal-depth false alarms from 24/24 (44,373 cells in v0.14.0) to 0/24 (0 cells) on both `(1×, 1×, 3×)` and `(1×, 2×, 4×)` recomputed-PCA nulls.
+- **Deterministic Fixed-Tree `T_0` exchangeable looks (new in v0.15.0):** Rather than re-splitting a fresh quantization tree on each thinned look, v0.15.0 builds one deterministic label-blind tree `T_0` and streams each equal-depth look's coordinates onto `T_0` via `reproject_onto_manifold()`. This cuts 5-seed with-counts abundance flip rates 1.8–6× across Stephenson 2021 (59,873 cells: 6.5% → 1.09%), Kang (21.1% → 3.49% L4 / 3.00% Spot), Hagai (24.2% → 8.26%), and Wilk refitted PCA (26.3% → 15.0%; on Wilk's published PCA 5-seed disagreement rose from 51.5% → 64.0% DA and 3.1% → 28.4% state), while speeding two-group raw-count runs 1.1–2.1×.
+- **A fifth of the genes of one type halved** (48 studies): .542 of its cells are called, in 34 studies; 31,522 right genes and 919 wrong ones (2.83%). edgeR, told the types, names 31,382 right genes and 6,271 wrong ones, most of them in types without a change (corrected within each type, as is usual; over all types together 18,884 and 4,411).
+- **Weaker or fewer changes**, right and wrong genes, edgeR's in brackets: genes lowered by 30 % .263 of the cells, 2,232 and 108 (2,655 and 3,712); a fiftieth of the genes halved .297, 862 and 60 (925 and 3,653); one arm thinned to a third as well .432, 8,428 and 252 (11,717 and 3,811); 4 against 4 donors .340, 7,632 and 404 (7,419 and 2,204).
+- **Cells beside the change are called, too:** of the called cells .164 mean (.172 pooled) lay outside the changed type (over the studies with a call), .212 with 4 against 4 donors. Populations are called whole, and those at the border of the changed type hold cells of others.
+- **More donors** (a lupus cohort, 400 cells per donor, 3 studies per regime): with 20 donors 579 (half) / 67 (−30%) of 2,541 planted genes are named, rising smoothly to 3,897 (half) / 1,942 (−30%) of 6,271 at 260 donors, 2.9 to 5.1 % of all named are wrong at every size; 100 donors with labels dealt anew: any change of expression in 1 of 40 (`asis`) and 0 of 16 (`thin3`), of abundance in 0 of 56 studies.
 
 ## What is fixed
 
@@ -168,6 +166,8 @@ lesions, mouse pancreas; as they are, with a type's genes halved, with one arm t
 | extreme-value floor fence | `z_mode + 2 / z_mode` | Gumbel upper-tail extrapolation from `SHALLOW` and `10 * SHALLOW` log-percentiles protecting the cell filter against single near-empty outliers | — |
 | Ledoit-Wolf ridge floor | `1e-6` | minimum shrinkage `rho` keeping `(1 - rho) K + rho mu I` invertible when all expressed genes are collinear | — |
 | donor variance floor | `min(max(weak, 1e-4), 0.05)` | minimum positive donor variance ratio in `Table.variances` keeping `among` full rank under indefinite `K` | — |
+| ranking Wakefield scales (`_RANK_WAKEFIELD_SCALES`) | `0.0625, 0.25, 1.0, 4.0` | multi-scale prior variances for unified Smyth-EB Wakefield ranking (`_rank_evidence_1dof`) in `multires.py` (single inclusion probability inside `resolution_posterior()`) | — |
+| minimum occupied histogram bins per child | `3` | continuous-Gaussian regularity guard preventing Schwarz BIC from splitting exact duplicate coordinates into Dirac-delta leaves (`quantize.py`) | — |
 | cells left out to judge the map | a tenth | cross-validation | 9 / 5 |
 | stop of the map's solver | a twentieth | of what is left to explain | 7 / 4 |
 | scale of the logarithm in the map: step | factor 4, then finer | of the search | 4 / 4, 8 / 2 |

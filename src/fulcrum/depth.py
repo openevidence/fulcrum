@@ -95,31 +95,76 @@ def kept(x: np.ndarray, p: np.ndarray, u: np.ndarray) -> np.ndarray:
 
 
 def alike(size: np.ndarray, x: np.ndarray, X0: np.ndarray) -> np.ndarray:
-    """The sizes (cells, depth) of the donors after both sides of the contrast x have been brought to the same distribution, as far as they differ by more than chance.
+    """The sizes (cells, depth) of the donors after all arms/axes of the contrast x (1-DOF or multi-DOF q >= 1) have been brought to the same distribution, as far as they differ by more than chance.
 
-    The donors of the two sides are coupled quantile by quantile, their weight the size of the contrast in them (nuisance X0 taken out), and a donor is to have the harmonic mean of the
-    smaller size of each couple. Labels without meaning, too, make sides that differ, and the reference sets are full of them: F, the squared difference of log size between the sides
-    over what its variance within the sides leads to expect, is 1 on average. So donors go the part 1 - 1 / F of the way (James and Stein), and none if F is below 1."""
-    if len(size) < 2:
-        return size.astype(np.float64)
+    For q = 1, couples the two sides quantile by quantile with James-Stein shrinkage 1 - 1/F. For q >= 2, projects log-size onto the GL(q)-invariant orthogonal contrast subspace Q_t and applies
+    the identical quantile coupling along the leading depth-contrast axis (up to q_eff passes until F <= 1), reducing identically to the 1-DOF formula when q = 1."""
+    cur = np.asarray(size, dtype=np.float64).copy()
+    if len(cur) < 2:
+        return cur
     U, _ = nuisance_basis(X0, rtol=1e-10)
-    side, y = x - U @ (U.T @ x), np.log(size)
-    y = y - U @ (U.T @ y)
-    order = np.argsort(size, kind="stable")
-    up, down = (order[a * side[order] > 1e-12 * np.abs(x).max()] for a in (1.0, -1.0))
-    along, df = float(side @ y) ** 2 / max(float(side @ side), 1e-300), len(x) - U.shape[1] - 1
-    beyond = 1 - max(float(y @ y) - along, 0.0) / max(df * along, 1e-300) if df > 0 else 0.0
-    if beyond <= 0 or len(up) == 0 or len(down) == 0:
-        return size.astype(np.float64)
-    a, b = (np.cumsum(np.abs(side[i])) for i in (up, down))
-    a, b = np.round(a / a[-1], 12), np.round(b / b[-1], 12)
-    q = np.union1d(a, b)
-    length = np.diff(np.r_[0.0, q])
-    i, j = (np.minimum(np.searchsorted(c, q - length / 2), len(c) - 1) for c in (a, b))
-    inverse, out = length / np.minimum(size[up[i]], size[down[j]]), size.astype(np.float64)
-    for donors, at in ((up, i), (down, j)):
-        out[donors] = np.bincount(at, length, len(donors)) / np.maximum(np.bincount(at, inverse, len(donors)), 1e-300)
-    return size * np.round(out / size, 12) ** beyond
+    Xa = np.asarray(x, dtype=np.float64)
+    if Xa.ndim == 1:
+        Xt_p = (Xa - U @ (U.T @ Xa))[:, None]
+        q_in = 1
+    else:
+        Xt_p = Xa - U @ (U.T @ Xa)
+        q_in = Xt_p.shape[1]
+    if q_in == 1:
+        side = Xt_p[:, 0]
+        y = np.log(cur)
+        y = y - U @ (U.T @ y)
+        order = np.argsort(cur, kind="stable")
+        up, down = (order[a * side[order] > 1e-12 * max(float(np.abs(Xa).max()), 1e-300)] for a in (1.0, -1.0))
+        along, df = float(side @ y) ** 2 / max(float(side @ side), 1e-300), len(cur) - U.shape[1] - 1
+        beyond = 1.0 - max(float(y @ y) - along, 0.0) / max(df * along, 1e-300) if df > 0 else 0.0
+        if beyond <= 0 or len(up) == 0 or len(down) == 0:
+            return cur
+        a, b = (np.cumsum(np.abs(side[i])) for i in (up, down))
+        a, b = np.round(a / a[-1], 12), np.round(b / b[-1], 12)
+        q = np.union1d(a, b)
+        length = np.diff(np.r_[0.0, q])
+        i, j = (np.minimum(np.searchsorted(c, q - length / 2), len(c) - 1) for c in (a, b))
+        inverse, out = length / np.minimum(cur[up[i]], cur[down[j]]), cur.copy()
+        for donors, at in ((up, i), (down, j)):
+            out[donors] = np.bincount(at, length, len(donors)) / np.maximum(np.bincount(at, inverse, len(donors)), 1e-300)
+        return cur * np.round(out / cur, 12) ** beyond
+
+    col_scale = np.maximum(np.max(np.abs(Xa), axis=0), 1e-300)
+    Xa_s = Xa / col_scale[None, :]
+    Xt_ps = Xa_s - U @ (U.T @ Xa_s)
+    Qt, _ = nuisance_basis(Xt_ps, rtol=1e-10)
+    q_eff = Qt.shape[1]
+    df = len(cur) - U.shape[1] - q_eff
+    if q_eff == 0 or df <= 0:
+        return cur
+    for _ in range(q_eff):
+        y = np.log(cur)
+        y = y - U @ (U.T @ y)
+        side = Qt @ (Qt.T @ y)
+        along = float(side @ side)
+        beyond = 1.0 - (q_eff * max(float(y @ y) - along, 0.0)) / max(df * along, 1e-300)
+        if beyond <= 0:
+            break
+        scale_s = max(float(np.abs(side).max()), 1e-300)
+        order = np.argsort(cur, kind="stable")
+        up, down = (order[a * side[order] > 1e-12 * scale_s] for a in (1.0, -1.0))
+        if len(up) == 0 or len(down) == 0:
+            break
+        a, b = (np.cumsum(np.abs(side[i])) for i in (up, down))
+        a, b = np.round(a / a[-1], 12), np.round(b / b[-1], 12)
+        q = np.union1d(a, b)
+        length = np.diff(np.r_[0.0, q])
+        i, j = (np.minimum(np.searchsorted(c, q - length / 2), len(c) - 1) for c in (a, b))
+        inverse, out = length / np.minimum(cur[up[i]], cur[down[j]]), cur.copy()
+        for donors, at in ((up, i), (down, j)):
+            out[donors] = np.bincount(at, length, len(donors)) / np.maximum(np.bincount(at, inverse, len(donors)), 1e-300)
+        nxt = cur * np.round(out / cur, 12) ** beyond
+        if float(np.max(np.abs(nxt - cur) / np.maximum(cur, 1e-300))) < 1e-6:
+            cur = nxt
+            break
+        cur = nxt
+    return cur
 
 
 def within_blocks(x: np.ndarray, X0: np.ndarray, blocks: np.ndarray | None) -> np.ndarray:
@@ -127,8 +172,11 @@ def within_blocks(x: np.ndarray, X0: np.ndarray, blocks: np.ndarray | None) -> n
     differ in every block would not seem to differ beside blocks that differ more."""
     if blocks is None:
         return X0
+    Xa = np.asarray(x, dtype=np.float64)
+    if Xa.ndim == 1:
+        Xa = Xa[:, None]
     member = (np.asarray(blocks)[:, None] == np.unique(blocks)).astype(np.float64)
-    return X0 if all(np.ptp(x[m > 0]) == 0 for m in member.T) else np.column_stack([X0, member])
+    return X0 if all(np.all(np.ptp(Xa[m > 0], axis=0) == 0) for m in member.T) else np.column_stack([X0, member])
 
 
 def donor_effect(y: np.ndarray, donor: np.ndarray, kind: np.ndarray, D: int, M: int) -> np.ndarray:

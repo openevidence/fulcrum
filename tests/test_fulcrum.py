@@ -4571,18 +4571,92 @@ def test_v0140_truthful_n_draws_capped_flag():
 
 
 def test_omnibus_q_ge_2_with_counts_emits_depth_warning():
-    """Multi-DOF omnibus contrasts with raw counts must warn that equal-depth thinning is 1-DOF only."""
+    """Multi-DOF omnibus contrasts with raw counts equalize depth for all q >= 1 (0 DA FP on structured 3-group depth gap) and warn on linear expression fallback."""
     import warnings
     rng = np.random.default_rng(19)
-    n_per = 60
-    donor = np.repeat(np.arange(9), n_per)
+    n_per = 120
+    donor = np.repeat(np.arange(12), n_per)
     N, G = len(donor), 80
-    Z = rng.normal(size=(N, 6)).astype(np.float32)
-    X_cnt = sp.csr_matrix(rng.poisson(3.0, size=(N, G)).astype(np.int32))
+    # Two real clusters + strong depth-driven embedding shift on Group C (4x deeper) so un-equalized v0.14.0 fires massive DA FP!
+    ct = np.tile(np.r_[np.zeros(n_per // 2, dtype=int), np.ones(n_per // 2, dtype=int)], 12)
+    mult = np.where(donor < 4, 1.0, np.where(donor < 8, 1.0, 4.0))
+    # Depth-correlated counts + recomputed-style depth-coupled embedding shift on Group C
+    base_lam = np.where(ct[:, None] == 0, 2.0, 6.0)
+    X_cnt = sp.csr_matrix(rng.poisson(base_lam * mult[:, None], size=(N, G)).astype(np.int32))
+    depth_z = np.log1p(np.asarray(X_cnt.sum(axis=1)).ravel())
+    Z = np.column_stack([
+        ct * 4.0 + (depth_z - depth_z.mean()) * 1.5,
+        rng.normal(size=(N, 5)),
+    ]).astype(np.float32)
     sids = np.array([f"D{d:02d}" for d in donor])
-    meta = pd.DataFrame({"grp": pd.Categorical(["A"] * 3 + ["B"] * 3 + ["C"] * 3)}, index=[f"D{d:02d}" for d in range(9)])
+    meta = pd.DataFrame({"grp": pd.Categorical(["A"] * 4 + ["B"] * 4 + ["C"] * 4)}, index=[f"D{d:02d}" for d in range(12)])
     with warnings.catch_warnings(record=True) as wrec:
         warnings.simplefilter("always")
-        fl.fit_arrays(Z, sids, meta, design="~ grp", contrast="grp", X_expr=X_cnt, test_intrinsic=False, device="cpu", seed=0)
+        r = fl.fit_arrays(Z, sids, meta, design="~ grp", contrast="grp", X_expr=X_cnt, test_intrinsic=True, device="cpu", seed=0)
+    assert r.n_leaves >= 2
+    assert int(r.da_sig.sum()) == 0
     msgs = [str(w.message) for w in wrec if issubclass(w.category, UserWarning)]
-    assert any("1-DOF" in m or "multi-DOF" in m for m in msgs), f"Missing multi-DOF depth warning; got: {msgs}"
+    assert not any("without depth thinning" in m.lower() for m in msgs), f"Unexpected v0.14.0 no-equalization warning: {msgs}"
+    assert any("1-DOF" in m or "multi-DOF" in m for m in msgs), f"Missing multi-DOF linear-expression warning; got: {msgs}"
+
+def test_v0150_eb_wakefield_rank_subtle_gradient():
+    """Unified Smyth-EB multi-scale Wakefield posterior expected effect ranks a subtle within-lineage continuous gradient cleanly."""
+    from sklearn.metrics import roc_auc_score
+    rng = np.random.default_rng(2026)
+    D, n_per = 12, 300
+    Zl, dl, ytl = [], [], []
+    for d in range(D):
+        ic = d >= D // 2
+        # Background cluster + lineage with smooth PC1 gradient
+        z_bg = rng.normal([5.0, 0.0, 0.0, 0.0, 0.0], 0.7, (n_per // 2, 5))
+        g = rng.uniform(-1.0, 1.0, n_per * 4)
+        w = np.exp(0.9 * g) if ic else np.ones_like(g)
+        pick = rng.choice(len(g), size=n_per // 2, replace=True, p=w / w.sum())
+        gp = g[pick]
+        z_gr = np.column_stack([gp * 2.0, rng.normal(0.0, 0.6, (len(gp), 4))])
+        Zl.append(np.vstack([z_bg, z_gr]).astype(np.float32))
+        dl.append(np.full(n_per, f"D{d:02d}"))
+        ytl.append(np.r_[np.zeros(n_per // 2, dtype=int), (np.abs(gp) >= 0.45).astype(int)])
+    Z = np.vstack(Zl); sids = np.concatenate(dl); yt = np.concatenate(ytl)
+    meta = pd.DataFrame({"grp": pd.Categorical(["ctrl"] * 6 + ["case"] * 6, categories=["ctrl", "case"])}, index=[f"D{d:02d}" for d in range(D)])
+    r = fl.fit_arrays(Z, sids, meta, design="~ grp", contrast="grp[T.case]", test_intrinsic=False, device="cpu", seed=0)
+    assert len(np.unique(r.da_score)) > 50
+    assert roc_auc_score(yt, r.da_score) >= 0.75
+    # Verify single-inclusion (no double sigmoid(lbf)) multi-scale Smyth-EB Wakefield ranking contract
+    from fulcrum.multires import Communities, _RANK_WAKEFIELD_SCALES
+    assert len(_RANK_WAKEFIELD_SCALES) == 4
+    assert hasattr(Communities, "_rank_evidence_1dof")
+    from fulcrum.quantize import build_quantized_manifold
+    from fulcrum.gauge import compute_heat_trace_weights, stage1_cauchy_donor_offsets
+    from fulcrum.glmm import build_design_matrix
+    qm = build_quantized_manifold(Z, sids, device="cpu")
+    vt, ev, evec, tc = compute_heat_trace_weights(qm.gram_leaves, qm.leaf_masses, qm.n_eff_donor, C_leaf=qm.C_leaf, donor_counts=qm.donor_counts)
+    lo = stage1_cauchy_donor_offsets(qm.C_leaf, qm.donor_counts, qm.leaf_masses, vt)
+    Xd, _, tc_idx = build_design_matrix(meta.loc[qm.donor_names], "~ grp", "grp[T.case]")[:3]
+    com = Communities(qm, np.delete(Xd, tc_idx, axis=1), Xd[:, tc_idx], lo, vt, ev, evec, tau_comp=tc)
+    lbf, eff, z = com._rank_evidence_1dof()
+    # Exact mathematical check against manual 4-scale Smyth-EB Student-t Wakefield posterior mean (catches double-sigmoid(lbf)!)
+    from fulcrum.multires import smyth_eb_shrink_batch, _cauchy_mode_batch
+    K_v = com.V
+    beta_m, var_m = com.beta_obs[None, :K_v], com.var_obs[None, :K_v]
+    fl_k, inf_k, exp_k, df_k = com.floor[:K_v], com.info[:K_v], com.expected[:K_v], com.df[:K_v]
+    v_f = np.maximum(var_m, fl_k / inf_k)
+    ratio_m = np.maximum(v_f / exp_k[None, :], 1e-4)
+    sp_p, d0_b = smyth_eb_shrink_batch(ratio_m, np.broadcast_to(df_k[None, :], ratio_m.shape))
+    vm_m = np.maximum(sp_p * exp_k[None, :], fl_k / inf_k)
+    dfm_m = np.minimum(d0_b, 1e4)[:, None] + df_k[None, :]
+    se_m = np.sqrt(vm_m)
+    bc_m = beta_m + _cauchy_mode_batch(beta_m[:, :com.M], np.maximum(se_m[:, :com.M], 1e-8), com.reference_weight)[:, None]
+    t2_m = (bc_m ** 2) / vm_m
+    lbfs_s, effs_s = [], []
+    for W_s in _RANK_WAKEFIELD_SCALES:
+        rr = 1.0 / (1.0 + W_s / vm_m)
+        lbfs_s.append(0.5 * np.log(rr) + 0.5 * (dfm_m + 1.0) * (np.log1p(t2_m / dfm_m) - np.log1p(t2_m * rr / dfm_m)))
+        effs_s.append(bc_m * (1.0 - rr))
+    lst = np.stack(lbfs_s, axis=0)
+    mx = np.max(lst, axis=0, keepdims=True)
+    wt = np.exp(lst - mx)
+    lbf_ref = mx[0] + np.log(np.mean(wt, axis=0))
+    eff_ref = np.sum((wt / np.maximum(np.sum(wt, axis=0, keepdims=True), 1e-300)) * np.stack(effs_s, axis=0), axis=0)
+    np.testing.assert_allclose(lbf[:, :com.M], lbf_ref[:, :com.M], rtol=1e-10, atol=1e-12)
+    np.testing.assert_allclose(eff, eff_ref, rtol=1e-10, atol=1e-12)

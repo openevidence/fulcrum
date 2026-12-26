@@ -573,6 +573,13 @@ def in_rows(X) -> sp.csr_matrix:
             X = X.astype(np.int64, copy=True)
         elif X.dtype.itemsize < 4:
             X = X.astype(np.int32, copy=True)
+    if X.indices.dtype == np.int64 and X.shape[1] < np.iinfo(np.int32).max:
+        X = sp.csr_matrix((X.data, X.indices.astype(np.int32, copy=False), X.indptr), shape=X.shape)
+    if not X.has_sorted_indices:
+        if not copied:
+            X = X.copy()
+            copied = True
+        X.sort_indices()
     return X
 
 

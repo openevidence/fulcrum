@@ -20,6 +20,7 @@ from .glmm import fit_null_only_batch, nuisance_basis, smyth_eb_shrink_batch
 from .quantize import _cpu_worker_budget, _resolve_torch_device, worker_pool
 
 LOG_EFFECT_VAR = 1.0
+_RANK_WAKEFIELD_SCALES = (0.0625, 0.25, 1.0, 4.0)
 TOGETHER = 256
 CACHED = 2 ** 19
 _WEBB6 = np.array([-math.sqrt(1.5), -1.0, -math.sqrt(0.5), math.sqrt(0.5), 1.0, math.sqrt(1.5)], dtype=np.float64)
@@ -679,13 +680,47 @@ class Communities:
         lbf, eff, z = self.evidence_omni(W_u, moderated=True, leaves_only=False, W2_u=W2_u, peer_picks=peer_picks)
         return resolution_posterior(self.merges, self.parent, self.stop, np.ones((len(z), self.M - 1)), lbf, eff, lone_share(self.M))[1]
 
+    def _rank_evidence_1dof(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Unified Smyth-EB multi-scale Wakefield evidence and spike-and-slab posterior expected effect E[beta | data]."""
+        K_v = self.V
+        beta, var = self.beta_obs[None, :K_v], self.var_obs[None, :K_v]
+        fl_k, inf_k, exp_k, df_k = self.floor[:K_v], self.info[:K_v], self.expected[:K_v], self.df[:K_v]
+        v_f = np.maximum(var, fl_k / inf_k)
+        ratio = np.maximum(v_f / exp_k[None, :], 1e-4)
+        sp_post, d0_b = smyth_eb_shrink_batch(ratio, np.broadcast_to(df_k[None, :], ratio.shape))
+        vm = np.maximum(sp_post * exp_k[None, :], fl_k / inf_k)
+        dfm = np.minimum(d0_b, 1e4)[:, None] + df_k[None, :]
+        se = np.sqrt(vm)
+        bc = beta + _cauchy_mode_batch(beta[:, :self.M], np.maximum(se[:, :self.M], 1e-8), self.reference_weight)[:, None]
+        t2 = (bc ** 2) / vm
+        lbfs, effs = [], []
+        for W_s in _RANK_WAKEFIELD_SCALES:
+            rr = 1.0 / (1.0 + W_s / vm)
+            lbfs.append(0.5 * np.log(rr) + 0.5 * (dfm + 1.0) * (np.log1p(t2 / dfm) - np.log1p(t2 * rr / dfm)))
+            effs.append(bc * (1.0 - rr))
+        lstack = np.stack(lbfs, axis=0)
+        estack = np.stack(effs, axis=0)
+        mx = np.max(lstack, axis=0, keepdims=True)
+        wt = np.exp(lstack - mx)
+        lbf = mx[0] + np.log(np.mean(wt, axis=0))
+        eff = np.sum((wt / np.maximum(np.sum(wt, axis=0, keepdims=True), 1e-300)) * estack, axis=0)
+        if self.M >= 2:
+            a_i, b_i = self.merges[:-1, 0], self.merges[:-1, 1]
+            delta = bc[:, a_i] - bc[:, b_i]
+            v_diff = vm[:, a_i] + vm[:, b_i]
+            df_d = (v_diff ** 2) / np.maximum((vm[:, a_i] ** 2) / dfm[:, a_i] + (vm[:, b_i] ** 2) / dfm[:, b_i], 1e-12)
+            pen = 0.5 * (df_d + 1.0) * np.log1p((delta ** 2) / (df_d * v_diff))
+            lbf = lbf.copy()
+            lbf[:, self.M:] = lbf[:, self.M:] - pen
+        return lbf, eff, bc / se
+
     def rank(self) -> tuple[np.ndarray, np.ndarray]:
         if self.q_dim == 1:
-            lbf, eff, z = self.evidence_1dof(None, moderated=False)
+            lbf, exp_eff, z = self._rank_evidence_1dof()
             pwr = shared_noise_power(self.merges, self.stop, self.noise, self.direction[None, :], z, self.dim)
-            effect = resolution_posterior(self.merges, self.parent, self.stop, pwr, lbf, eff, shares(self.M))[0]
+            effect = resolution_posterior(self.merges, self.parent, self.stop, pwr, lbf, exp_eff, shares(self.M))[0]
             return self.smooth(effect, self.lam_sure)[0], np.maximum(self.smooth(np.abs(effect), self.lam_sure), 0.0)[0]
-        lbf, eff, z = self.evidence_omni(None, moderated=False)
+        lbf, eff, z = self.evidence_omni(None, moderated=True)
         effect = resolution_posterior(self.merges, self.parent, self.stop, np.ones((1, self.M - 1)), lbf, eff, shares(self.M))[0]
         sm = np.maximum(self.smooth(np.abs(effect), self.lam_sure), 0.0)[0]
         return sm, sm

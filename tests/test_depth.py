@@ -666,3 +666,117 @@ def test_alike_and_fit_handle_zero_column_nuisance_design():
     meta = pd.DataFrame({"arm": np.where(ARM > 0, "b", "a")}, index=[f"s{d:02d}" for d in range(12)])
     res = fulcrum.fit_arrays(Z, ids, meta, design="~ 0 + arm", contrast="arm[b] - arm[a]", X_expr=X, test_intrinsic=True, seed=0)
     assert np.all(np.isfinite(res.da_fdr)) and np.all(np.isfinite(res.state_fdr))
+
+
+def test_multidof_q_ge_2_alike_gl_invariant():
+    """Multi-DOF alike() equalizes 3-group (1x, 2x, 4x) depths and is invariant to GL(q) reference-level reparameterization."""
+    from fulcrum.depth import alike
+    size = np.array([1000.0] * 4 + [2000.0] * 4 + [4000.0] * 4)
+    X0 = np.ones((12, 1))
+    # Reference = group A vs Reference = group C (invertible GL(2) change of basis)
+    Xt_A = np.column_stack([[0]*4 + [1]*4 + [0]*4, [0]*4 + [0]*4 + [1]*4]).astype(np.float64)
+    Xt_C = np.column_stack([[1]*4 + [0]*4 + [0]*4, [0]*4 + [1]*4 + [0]*4]).astype(np.float64)
+    out_A = alike(size, Xt_A, X0)
+    out_C = alike(size, Xt_C, X0)
+    np.testing.assert_allclose(out_A, out_C, rtol=1e-10, atol=1e-10)
+    assert out_A.max() / out_A.min() < 1.05
+    # Extreme column-scale ratio (1 vs 1e12) must not drop the smaller-scale column
+    Xt_scaled = np.column_stack([Xt_A[:, 0], 1e12 * Xt_A[:, 1]])
+    out_sc = alike(size, Xt_scaled, X0)
+    np.testing.assert_allclose(out_sc, out_A, rtol=1e-10, atol=1e-10)
+
+
+def test_reproject_onto_manifold_preserves_mass_and_structure():
+    """Streaming reproject_onto_manifold preserves tree topology and total cell mass on shifted coordinates."""
+    from fulcrum.quantize import build_quantized_manifold, reproject_onto_manifold
+    rng = np.random.default_rng(7)
+    Z = np.vstack([rng.normal(-3.0, 0.7, (400, 6)), rng.normal(3.0, 0.7, (400, 6))]).astype(np.float32)
+    donors = np.array([f"D{i % 8:02d}" for i in range(800)])
+    qm0 = build_quantized_manifold(Z, donors, device="cpu")
+    qm_id = reproject_onto_manifold(Z, qm0, qm0.donor_codes, device="cpu")
+    np.testing.assert_allclose(qm_id.C_leaf, qm0.C_leaf, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(qm_id.gram_leaves, qm0.gram_leaves, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(qm_id.kappa_leaf, qm0.kappa_leaf, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(qm_id.leaf_masses, qm0.leaf_masses, rtol=1e-12, atol=1e-12)
+    Z_shift = (Z + rng.normal(0.0, 0.1, Z.shape)).astype(np.float32)
+    qm1 = reproject_onto_manifold(Z_shift, qm0, qm0.donor_codes, device="cpu")
+    assert qm1.C_leaf.shape == qm0.C_leaf.shape
+    np.testing.assert_allclose(qm1.C_leaf.sum(), 800.0, rtol=1e-5)
+    assert np.all(np.isfinite(qm1.C_leaf)) and np.all(np.isfinite(qm1.gram_leaves))
+    try:
+        import torch
+        if torch.cuda.is_available():
+            qm1_cu = reproject_onto_manifold(Z_shift, qm0, qm0.donor_codes, device="cuda")
+            np.testing.assert_allclose(qm1_cu.C_leaf, qm1.C_leaf, rtol=1e-4, atol=1e-4)
+            np.testing.assert_array_equal(qm1_cu.cell_leaf_hard, qm1.cell_leaf_hard)
+    except ImportError:
+        pass
+
+
+def test_reproject_onto_manifold_translation_invariant():
+    """reproject_onto_manifold() is invariant to large constant coordinate shifts (Z + 1e4)."""
+    from dataclasses import replace
+    from fulcrum.quantize import build_quantized_manifold, reproject_onto_manifold
+    rng = np.random.default_rng(13)
+    Z = np.vstack([rng.normal(-3.0, 0.7, (240, 6)), rng.normal(3.0, 0.7, (240, 6))]).astype(np.float32)
+    sids = np.repeat([f"D{i}" for i in range(8)], 60)
+    qm = build_quantized_manifold(Z, sids, device="cpu")
+    r0 = reproject_onto_manifold(Z, qm, qm.donor_codes, device="cpu")
+    shift = np.float32(1e4)
+    qm_s = replace(qm, leaf_centroids=qm.leaf_centroids + float(shift))
+    r1 = reproject_onto_manifold(Z + shift, qm_s, qm.donor_codes, device="cpu")
+    np.testing.assert_allclose(r1.C_leaf, r0.C_leaf, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(r1.leaf_iso_vars, r0.leaf_iso_vars, rtol=1e-5, atol=1e-6)
+
+
+def test_multidof_alike_partially_nested_within_blocks():
+    """Pre-projection column scaling prevents ~1e-16 roundoff from inflating q_eff on partially-nested within_blocks contrasts."""
+    from fulcrum.depth import alike, within_blocks
+    D = 16
+    blocks = np.repeat(np.arange(4), 4)
+    arm_b = np.array([0, 0, 1, 1, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0], dtype=np.float64)
+    arm_c = np.array([0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1], dtype=np.float64)
+    X_q2 = np.column_stack([arm_b, arm_c])
+    X0 = np.ones((D, 1), dtype=np.float64)
+    X0_blk = within_blocks(X_q2, X0, blocks)
+    X0_blk_1 = within_blocks(arm_b, X0, blocks)
+    for seed in range(10):
+        rng = np.random.default_rng(100 + seed)
+        size = np.exp(np.log(2000.0) + rng.normal(0.0, 0.30, D))
+        size[arm_b > 0] *= 1.6
+        out_q2 = alike(size, X_q2, X0_blk)
+        out_q1 = alike(size, arm_b, X0_blk_1)
+        np.testing.assert_allclose(out_q2, out_q1, rtol=1e-12, atol=1e-10)
+        np.testing.assert_allclose(out_q2[arm_c > 0], size[arm_c > 0], rtol=1e-12, atol=1e-10)
+
+
+def test_reproject_onto_manifold_scale_invariant_e2e():
+    """reproject_onto_manifold and end-to-end fit_arrays preserve exact scale invariance Z -> 1e-4 * Z."""
+    import fulcrum as fl
+    from fulcrum.quantize import build_quantized_manifold, reproject_onto_manifold
+    rng = np.random.default_rng(7)
+    D, n_per = 12, 40
+    Z_parts, d_parts = [], []
+    for d in range(D):
+        c0 = rng.normal(-3.0, 0.5, (n_per // 2, 6))
+        c1 = rng.normal(3.0, 0.5, (n_per // 2, 6))
+        Z_parts.append(np.vstack([c0, c1]))
+        d_parts.append(np.full(n_per, f"D{d:02d}"))
+    Z = np.vstack(Z_parts).astype(np.float32)
+    sids = np.concatenate(d_parts)
+    qm1 = build_quantized_manifold(Z, sids, device="cpu")
+    rp1 = reproject_onto_manifold(Z, qm1, qm1.donor_codes, device="cpu")
+    Z_s = (Z * np.float32(2.0 ** -14)).astype(np.float32)
+    qm2 = build_quantized_manifold(Z_s, sids, device="cpu")
+    rp2 = reproject_onto_manifold(Z_s, qm2, qm2.donor_codes, device="cpu")
+    assert len(qm1.leaf_masses) == len(qm2.leaf_masses)
+    np.testing.assert_allclose(np.sort(rp1.C_leaf.ravel()), np.sort(rp2.C_leaf.ravel()), rtol=1e-5, atol=1e-5)
+    X_arr = rng.poisson(3.0, size=(D * n_per, 80)).astype(np.int32)
+    X_arr[D * n_per // 2 :] = rng.poisson(9.0, size=(D * n_per // 2, 80)).astype(np.int32)
+    X_csr = sp.csr_matrix(X_arr)
+    meta = pd.DataFrame({"grp": pd.Categorical(["ctrl"] * 6 + ["case"] * 6, categories=["ctrl", "case"])}, index=[f"D{d:02d}" for d in range(D)])
+    r1 = fl.fit_arrays(Z, sids, meta, design="~ grp", contrast="grp[T.case]", X_expr=X_csr, test_intrinsic=False, device="cpu", seed=0)
+    r2 = fl.fit_arrays(Z_s, sids, meta, design="~ grp", contrast="grp[T.case]", X_expr=X_csr, test_intrinsic=False, device="cpu", seed=0)
+    assert int(np.sum(r1.da_sig != r2.da_sig)) == 0
+    np.testing.assert_allclose(r1.da_fdr, r2.da_fdr, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(r1.da_lfc, r2.da_lfc, rtol=1e-4, atol=1e-4)

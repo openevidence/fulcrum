@@ -662,3 +662,20 @@ def test_freedman_lane_continuous_nuisance_and_gene_ref_budget():
     r_full = ex.References(x, np.zeros(D), 0.05, np.random.default_rng(0), looks=1)
     r_look = ex.References(x, np.zeros(D), 0.05, np.random.default_rng(0), looks=4)
     assert len(r_full.numbers) >= 3 * len(r_look.numbers)
+
+
+def test_in_rows_unsorted_int32_does_not_mutate_caller():
+    """in_rows() sorts CSR indices for downstream consumers without mutating a caller's unsorted int32 CSR matrix."""
+    from fulcrum.expression import in_rows
+    X = sp.csr_matrix(
+        (np.array([3, 1, 2, 4], dtype=np.int32),
+         np.array([5, 1, 4, 2], dtype=np.int32),
+         np.array([0, 2, 4], dtype=np.int32)),
+        shape=(2, 8),
+    )
+    assert not X.has_sorted_indices
+    orig_indices = X.indices.copy()
+    out = in_rows(X)
+    assert out.has_sorted_indices
+    assert not X.has_sorted_indices
+    np.testing.assert_array_equal(X.indices, orig_indices)

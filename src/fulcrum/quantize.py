@@ -213,8 +213,11 @@ def _1d_exact_gmm_bic_cpu(
     found = False
     for piL, mL, vL, mR, vR in cands:
         gmm_cut = _exact_gmm_bayes_cut(piL, mL, vL, mR, vR)
-        m_left = float(np.sum(weights[proj <= gmm_cut]))
+        left_mask = proj <= gmm_cut
+        m_left = float(np.sum(weights[left_mask]))
         if m_left < min_child_mass or (total_w - m_left) < min_child_mass:
+            continue
+        if int(np.sum(centers[nz] <= gmm_cut)) < 3 or int(np.sum(centers[nz] > gmm_cut)) < 3:
             continue
         lpL = math.log(piL) - 0.5 * (math.log(2.0 * math.pi * vL) + ((proj - mL) ** 2) / vL)
         lpR = math.log(1.0 - piL) - 0.5 * (math.log(2.0 * math.pi * vR) + ((proj - mR) ** 2) / vR)
@@ -291,8 +294,11 @@ def _1d_exact_gmm_bic_cuda(
             cands = _hist_em_3start(centers[nz], hist[nz] / float(np.sum(hist[nz])), v1, dx)
             for piL, mL, vL, mR, vR in cands:
                 gmm_cut = _exact_gmm_bayes_cut(piL, mL, vL, mR, vR)
-                m_left = float(torch.sum(w_sub[pj64 <= gmm_cut]).item())
+                lmask = pj64 <= gmm_cut
+                m_left = float(torch.sum(w_sub[lmask]).item())
                 if m_left < min_child_mass or (mass - m_left) < min_child_mass:
+                    continue
+                if int(np.sum(centers[nz] <= gmm_cut)) < 3 or int(np.sum(centers[nz] > gmm_cut)) < 3:
                     continue
                 cL = math.log(piL) - 0.5 * math.log(2.0 * math.pi * vL)
                 cR = math.log(1.0 - piL) - 0.5 * math.log(2.0 * math.pi * vR)
@@ -1018,3 +1024,66 @@ def project_leaf_values_streaming(
         for (s, e), ft in zip(chunks, futs):
             out[s:e] = ft.result()
     return out[:, 0] if squeeze else out
+
+
+
+def reproject_onto_manifold(
+    Z: np.ndarray,
+    qm: QuantizedManifold,
+    donor_codes: np.ndarray,
+    device: str = "auto",
+) -> QuantizedManifold:
+    """Stream soft leaf-mass counts C_leaf, C2_leaf, kappa_leaf, overlap Gram G, and hard leaf assignments of Z onto a fixed tree qm."""
+    from dataclasses import replace as _dc_replace
+
+    Z32 = np.asarray(Z, dtype=np.float32)
+    N = Z32.shape[0]
+    D = len(qm.donor_names)
+    M = len(qm.leaf_centroids)
+    dc = np.asarray(donor_codes, dtype=np.int32)
+    donor_counts = np.bincount(dc, minlength=D).astype(np.int64)
+    n_eff_donor, _ = effective_depth(donor_counts)
+    w = np.minimum(1.0, n_eff_donor / np.maximum(donor_counts, 1))[dc]
+    w = w / max(float(np.sum(w)), 1e-300)
+    mass_cut = 1.0 - 1.0 / max(n_eff_donor, 2.0)
+
+    iso_vars_use = np.maximum(np.asarray(qm.leaf_iso_vars, dtype=np.float64), 1e-12)
+
+    leaf_share = qm.leaf_share if qm.leaf_share is not None else qm.leaf_masses
+    torch_dev = _resolve_torch_device(device) if (device == "cuda" or N >= 50000) else None
+    if M == 1:
+        C_leaf = donor_counts.astype(np.float64)[:, None]
+        C2_leaf = C_leaf.copy()
+        gram_leaves = np.ones((1, 1), dtype=np.float64)
+        dom_leaf = np.zeros(N, dtype=np.int32)
+    elif torch_dev is not None:
+        import torch
+        Z_gpu = torch.as_tensor(Z32, dtype=torch.float32, device=torch_dev)
+        w_gpu = torch.as_tensor(w, dtype=torch.float64, device=torch_dev)
+        C_leaf, C2_leaf, gram_leaves, dom_leaf = _streaming_accumulate_cuda(
+            Z_gpu, qm.leaf_centroids, iso_vars_use, leaf_share, w_gpu, dc, D,
+            qm.q_cand, mass_cut, torch_dev, leaf_k_eff=qm.leaf_k_eff,
+        )
+        del Z_gpu, w_gpu
+    else:
+        C_leaf, C2_leaf, gram_leaves, dom_leaf = _streaming_accumulate_cpu(
+            Z32, qm.leaf_centroids, iso_vars_use, leaf_share, w, dc, D,
+            qm.q_cand, mass_cut, leaf_k_eff=qm.leaf_k_eff,
+        )
+    leaf_masses_new = np.bincount(dom_leaf, weights=1.0 / np.maximum(donor_counts[dc], 1), minlength=M) / max(D, 1)
+    kappa_leaf_new = np.where(C_leaf > 1e-12, np.clip(C2_leaf / np.maximum(C_leaf, 1e-12), 1e-4, 1.0), 1.0)
+    return _dc_replace(
+        qm,
+        leaf_iso_vars=iso_vars_use,
+        leaf_masses=leaf_masses_new,
+        cell_leaf_hard=dom_leaf.astype(np.int32),
+        donor_codes=dc,
+        donor_counts=donor_counts,
+        n_eff_donor=float(n_eff_donor),
+        cell_weights=w,
+        C_leaf=C_leaf,
+        C2_leaf=C2_leaf,
+        kappa_leaf=kappa_leaf_new,
+        gram_leaves=gram_leaves,
+        mass_cut=mass_cut,
+    )
