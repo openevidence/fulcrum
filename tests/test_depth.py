@@ -322,20 +322,26 @@ def test_unequal_depth_alone_gives_no_calls_and_a_change_is_still_found():
 
 def test_counts_named_for_the_test_of_abundance():
     import anndata as ad
-    hits = {None: 0, "counts": 0}
+    hits = {None: 0, "counts": 0, "no_counts": 0}
     for seed in range(3):
         Z, X, donor, kind, _ = study(seed + 30, 1 / 4, types=5, cells=100, genes=300)
-        data = ad.AnnData(sp.csr_matrix(np.log1p(X.toarray().astype(np.float32))), obs=pd.DataFrame({"donor": np.array([f"s{d:02d}" for d in range(12)])[donor], "arm": np.where(ARM[donor] > 0, "b", "a")}), layers={"counts": X})
+        X_log = sp.csr_matrix(np.log1p(X.toarray().astype(np.float32)))
+        obs_df = pd.DataFrame({"donor": np.array([f"s{d:02d}" for d in range(12)])[donor], "arm": np.where(ARM[donor] > 0, "b", "a")})
+        data = ad.AnnData(X_log.copy(), obs=obs_df, layers={"counts": X})
         data.obs_names, data.var_names, data.obsm["X_pca"] = [f"c{i}" for i in range(len(donor))], [f"g{i}" for i in range(300)], Z
-        for layer in hits:
+        for layer in (None, "counts"):
             r = fulcrum.fit(data, design="~ arm", sample_key="donor", layer=layer, align="none")
             assert r.states is None and r.state_sig is None
             hits[layer] += int(r.da_sig.any())
+        data_no = ad.AnnData(X_log.copy(), obs=obs_df)
+        data_no.obs_names, data_no.var_names, data_no.obsm["X_pca"] = data.obs_names, data.var_names, Z
+        r_no = fulcrum.fit(data_no, design="~ arm", sample_key="donor", align="none")
+        hits["no_counts"] += int(r_no.da_sig.any())
         assert np.array_equal(data.obsm["X_pca"], Z) and np.array_equal(data.layers["counts"].data, X.data)      # the data stay as they are
         data.layers["logged"] = sp.csr_matrix(sp.diags(1e4 / np.asarray(X.sum(axis=1)).ravel()) @ X).log1p()
         with pytest.warns(UserWarning, match="without bringing the donors to the same sequencing depth"):
             fulcrum.fit(data[:, :50].copy(), design="~ arm", sample_key="donor", layer="logged", align="none")
-    assert hits["counts"] <= 1 < hits[None]
+    assert hits["counts"] <= 1 and hits[None] <= 1 and hits["no_counts"] > 1
 
 
 def test_samples_that_belong_together_are_compared_within_their_block():

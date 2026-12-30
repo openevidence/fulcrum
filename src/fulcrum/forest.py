@@ -7,7 +7,7 @@ import numpy as np
 from scipy.special import gammaincinv
 
 from .align import one_pass, peers_of
-from .quantize import bounded_map, worker_pool
+from .quantize import _available_memory_bytes, bounded_map, worker_pool
 from .trees import AT_ONCE, GOLDEN, Tree, effective_depth, plant
 
 EVEN = 4.0                       # shape of the gamma law of the weights of the donors: 1 would be Rubin's Bayesian bootstrap, more is less uneven; results do not hang on it
@@ -95,7 +95,9 @@ def bring_together(looks: list[Look], here: list, N: int, strata: np.ndarray | N
             if not live_trees:
                 continue
             Z, donor = look.places[order], look.donor[order]
-            in_flight = 1 if (torch_dev is not None or N >= 200_000) else min(threads, 2)
+            per_guide_bytes = max(len(Z) * (K_dim * 8 + 32), 1)
+            mem_flight = max(1, int((_available_memory_bytes() * 0.25) // per_guide_bytes))
+            in_flight = 1 if torch_dev is not None else max(1, min(threads, len(live_trees), mem_flight))
             inner_t = max(threads // in_flight, 1)
 
             def one(tree):

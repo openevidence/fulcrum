@@ -253,3 +253,106 @@ def noise(H, weight):
         for part in bounded_map(pool, H.threads, one, range(len(H.pieces))):
             total += part
     return out, in_common(*total)
+
+
+def can_accumulate(x):
+    """True when x is a standard CompactCSR, ThinnedView, or exact sp.csr_matrix (not a custom subclass)."""
+    from ._packed import CompactCSR, ThinnedView
+    base = x.base if isinstance(x, ThinnedView) else x
+    if not (isinstance(base, CompactCSR) or type(base) is sp.csr_matrix):
+        return False
+    return can_read(base)
+
+
+def accumulate_leaf(x, rows, donors, depths, C, total_g, cross, square):
+    """Zero-copy leaf count & moment accumulation matching States.read/of_leaf bit-for-bit."""
+    from . import depth
+    from ._packed import CompactCSR, ThinnedView, _G_LUT, _X_LUT
+
+    if isinstance(x, ThinnedView):
+        base, moving = x.base, True
+        share, cells, genes, look, stays = x.share, x.cells, x.genes, x.look, x.stays
+    else:
+        base, moving = x, False
+        share = cells = genes = stays = None
+        look = 0
+
+    n_rows, n_cols = base.shape
+    rows = np.asarray(rows, dtype=np.int64)
+    if rows.ndim != 1:
+        raise ValueError("rows must be 1-dimensional")
+    if rows.size == 0:
+        return
+    rows = np.ascontiguousarray(np.where(rows < 0, rows + n_rows, rows), dtype=np.int64)
+    if int(rows.min()) < 0 or int(rows.max()) >= n_rows:
+        raise IndexError("Row index out of bounds in accumulate_leaf()")
+    donors = np.ascontiguousarray(donors, dtype=np.int64)
+    depths = np.ascontiguousarray(depths, dtype=np.float64)
+    if donors.shape != rows.shape or depths.shape != rows.shape:
+        raise ValueError("donors and depths must match rows shape")
+    if int(donors.min()) < 0 or int(donors.max()) >= C.shape[0]:
+        raise IndexError("Donor index out of bounds in accumulate_leaf()")
+
+    packed = isinstance(base, CompactCSR)
+    short, escape, code = np.empty(0, np.int16), np.empty(0, np.int64), np.empty(0, np.uint8)
+    if packed:
+        ptr = base._orig_indptr
+        escape = np.ascontiguousarray(base._orig_esc_ptr[rows], dtype=np.int64)
+        code, col, raw = base._q, base._dc, base._dx
+        if col.dtype == np.int16:
+            short, col = col, np.empty(0, np.int32)
+    else:
+        ptr, col, raw = base.indptr, base.indices, base.data
+
+    starts = np.ascontiguousarray(ptr[rows], dtype=np.int64)
+    ends = np.ascontiguousarray(ptr[rows + 1], dtype=np.int64)
+    if packed and base._row_mask is not None:
+        ends = np.where(base._row_mask[rows], ends, starts)
+    if stays is not None:
+        ends = np.where(stays[rows], ends, starts)
+
+    phase = int(depth.turned(np.zeros(1, np.uint64), look)[0]) if moving else 0
+    width = max(1, depth.LEAST // (depth.MANY + 1)) if moving else max(len(rows), 1)
+    if moving:
+        genes = np.require(genes, requirements=["A", "C"])
+        cap_init = 8192
+        ex_r = np.empty(cap_init, dtype=np.int64)
+        ex_c = np.empty(cap_init, dtype=np.int64)
+        ex_v = np.empty(cap_init, dtype=np.float64)
+    else:
+        p = np.empty(0, dtype=np.float64)
+        loc = np.empty(0, dtype=np.int64)
+        first = np.empty((0, 0), dtype=np.float64)
+        cell = genes = np.empty(0, dtype=np.uint64)
+        ex_r = np.empty(0, dtype=np.int64)
+        ex_c = np.empty(0, dtype=np.int64)
+        ex_v = np.empty(0, dtype=np.float64)
+
+    for i in range(0, len(rows), width):
+        j = min(i + width, len(rows))
+        if moving:
+            p = np.ascontiguousarray(share[rows[i:j]], dtype=np.float64)
+            cell = np.ascontiguousarray(cells[rows[i:j]], dtype=np.uint64)
+            probabilities, loc = np.unique(p, return_inverse=True)
+            loc = np.ascontiguousarray(loc.ravel(), dtype=np.int64)
+            first = _starts(probabilities)
+        esc_slice = escape[i:j] if packed else escape
+        extra = kernel.accumulate(
+            starts[i:j], ends[i:j], esc_slice, code, short, col, raw, _G_LUT, _X_LUT,
+            p, loc, first, cell, genes, phase, donors[i:j], depths[i:j],
+            n_cols, C, total_g, cross, square, ex_r, ex_c, ex_v, packed, moving,
+        )
+        if extra:
+            if extra > len(ex_r):
+                ex_r = np.empty(extra, dtype=np.int64)
+                ex_c = np.empty(extra, dtype=np.int64)
+                ex_v = np.empty(extra, dtype=np.float64)
+                kernel.collect_extra(
+                    starts[i:j], ends[i:j], esc_slice, code, short, col, raw, _G_LUT, _X_LUT,
+                    p, first.shape[1], n_cols, ex_r, ex_c, ex_v, packed,
+                )
+            er, ec, ev = ex_r[:extra], ex_c[:extra], ex_v[:extra]
+            u_tail = depth.uniform(cell[er], genes[ec], look)
+            v_cast = ev.astype(base.dtype) if np.issubdtype(base.dtype, np.integer) else ev
+            y_tail = depth.kept(v_cast, p[er], u_tail).astype(np.float64)
+            kernel.accumulate_tail(er, ec, y_tail, donors[i:j], depths[i:j], C, total_g, cross, square)

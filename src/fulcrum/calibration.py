@@ -23,17 +23,60 @@ def _scale_norm_mat(arr: np.ndarray) -> np.ndarray:
     return out
 
 
+def _quantize_lattice(vals: np.ndarray) -> np.ndarray:
+    """Irrational-offset integer lattice quantization after zero-snap (eliminates dyadic 1/2^k and decimal 0.xxxx5 cliffs)."""
+    v = np.where(np.abs(vals) <= 1e-9, 0.0, vals)
+    return np.where(v == 0.0, 0, np.floor(v * 1e5 + 0.6180339887498949).astype(np.int64))
+
+
 def _encode_target_rows(x_target: np.ndarray) -> np.ndarray:
-    """Encode 1D or 2D categorical target rows into scale-invariant integer level codes."""
-    arr = _scale_norm_mat(x_target)
-    if arr.ndim == 1:
-        _, inv = np.unique(np.round(arr, 6), return_inverse=True)
-        return inv.astype(np.int64)
-    keys = [tuple(np.round(arr[i], 6)) for i in range(arr.shape[0])]
-    ka = np.empty(len(keys), dtype=object)
-    ka[:] = keys
-    _, inv = np.unique(ka, return_inverse=True)
-    return inv.astype(np.int64)
+    """Encode 1D or 2D target rows into O(q)-invariant integer level codes ordered by first appearance."""
+    a = np.asarray(x_target, dtype=np.float64)
+    n = len(a)
+    if n == 0:
+        return np.zeros(0, dtype=np.int64)
+    if a.ndim == 1:
+        arr = _scale_norm_mat(a)
+        order = np.argsort(arr, kind="stable")
+        codes = np.empty(n, dtype=np.int64)
+        cur = 0
+        codes[order[0]] = 0
+        for idx in range(1, n):
+            if abs(float(arr[order[idx]]) - float(arr[order[idx - 1]])) > 1e-6:
+                cur += 1
+            codes[order[idx]] = cur
+        _, first_pos = np.unique(codes, return_index=True)
+        remap = np.empty(cur + 1, dtype=np.int64)
+        remap[codes[np.sort(first_pos)]] = np.arange(len(first_pos), dtype=np.int64)
+        return remap[codes]
+    ac = a - a.mean(axis=0, keepdims=True)
+    norms = np.linalg.norm(ac, axis=1)
+    scale = max(float(norms.max()), 1.0)
+    tol = 1e-6 * scale
+    order = np.argsort(norms, kind="stable")
+    codes = np.full(n, -1, dtype=np.int64)
+    reps: list[np.ndarray] = []
+    rep_norms: list[float] = []
+    for pos_i in range(n):
+        idx = int(order[pos_i])
+        row = ac[idx]
+        rn = float(norms[idx])
+        found = -1
+        for cid in range(len(reps) - 1, -1, -1):
+            if rn - rep_norms[cid] > tol:
+                break
+            if float(np.linalg.norm(row - reps[cid])) <= tol:
+                found = cid
+                break
+        if found < 0:
+            found = len(reps)
+            reps.append(row)
+            rep_norms.append(rn)
+        codes[idx] = found
+    _, first_pos = np.unique(codes, return_index=True)
+    remap = np.empty(len(reps), dtype=np.int64)
+    remap[codes[np.sort(first_pos)]] = np.arange(len(first_pos), dtype=np.int64)
+    return remap[codes]
 
 
 def _block_permutation_plan(
@@ -81,6 +124,204 @@ def _block_permutation_plan(
         _, g_inv = np.unique(ka, return_inverse=True)
         groups = [np.where(g_inv == g)[0] for g in range(int(g_inv.max()) + 1)]
         return "within_block", groups, blk_inv
+
+
+
+def _canon_subspace_key(U_arr: np.ndarray, groups: list[np.ndarray]) -> tuple:
+    """Exact GL(q)-invariant canonical subspace key of stratum-centered col(U_arr), free of dyadic/decimal rounding cliffs."""
+    Uc = np.asarray(U_arr, dtype=np.float64).copy()
+    if Uc.ndim == 1:
+        Uc = Uc[:, None]
+    for grp in groups:
+        if len(grp) > 0:
+            Uc[grp] -= Uc[grp].mean(axis=0, keepdims=True)
+    if Uc.shape[0] == 0 or Uc.shape[1] == 0:
+        return (0,)
+    if Uc.shape[1] == 1:
+        u = Uc[:, 0]
+        nrm = float(np.linalg.norm(u))
+        if nrm <= 1e-12:
+            return (0,)
+        u = u / nrm
+        au = np.abs(u)
+        mx = float(au.max())
+        piv = int(np.flatnonzero(au >= mx * (1.0 - 1e-7))[0])
+        if u[piv] < 0.0:
+            u = -u
+        return (1, *_quantize_lattice(u).tolist())
+    Qp, svp, _ = np.linalg.svd(Uc, full_matrices=False)
+    rk = int((svp > 1e-10 * max(float(svp[0]) if len(svp) else 0.0, 1e-30)).sum())
+    if rk == 0:
+        return (0,)
+    Qp = Qp[:, :rk]
+    act = np.flatnonzero(np.linalg.norm(Qp, axis=1) > 1e-12)
+    if len(act) == 0:
+        return (0,)
+    Qa = Qp[act]
+    if len(act) <= 256:
+        P = Qa @ Qa.T
+        iu = np.triu_indices(len(act))
+        return (rk, *act.tolist(), *_quantize_lattice(P[iu]).tolist())
+    R = Qa.copy()
+    pivs: list[int] = []
+    for _ in range(rk):
+        rn = np.linalg.norm(R, axis=1)
+        mx = float(rn.max())
+        if mx <= 1e-12:
+            break
+        piv = int(np.flatnonzero(rn >= mx * (1.0 - 1e-7))[0])
+        pivs.append(piv)
+        v = R[piv] / rn[piv]
+        R = R - np.outer(R @ v, v)
+    if len(pivs) < rk:
+        if not pivs:
+            return (0,)
+        Qa = Qa[:, :len(pivs)]
+    C_can = Qa @ np.linalg.inv(Qa[pivs, :len(pivs)])
+    return (len(pivs), *act[pivs].tolist(), *_quantize_lattice(C_can.ravel()).tolist())
+
+
+def _subspace_sym_order(U_base: np.ndarray, unit_codes: np.ndarray, groups: list[np.ndarray]) -> int:
+    """Exact order |G_sym| of profile-preserving row-code permutations leaving stratum-centered col(U_base) invariant."""
+    uniq_codes, first_idx = np.unique(unit_codes, return_index=True)
+    K = len(uniq_codes)
+    if K <= 1 or K > 64:
+        return 1
+    Uc = np.asarray(U_base, dtype=np.float64).copy()
+    if Uc.ndim == 1:
+        Uc = Uc[:, None]
+    for grp in groups:
+        if len(grp) > 0:
+            Uc[grp] -= Uc[grp].mean(axis=0, keepdims=True)
+    uc_norm = float(np.linalg.norm(Uc))
+    if uc_norm <= 1e-12:
+        return 1
+    Qu, sv, _ = np.linalg.svd(Uc, full_matrices=False)
+    rk = int((sv > 1e-10 * float(sv[0])).sum())
+    if rk == 0:
+        return 1
+    Qu = Qu[:, :rk]
+    profs = [tuple(int(np.sum(unit_codes[grp] == uc)) for grp in groups) for uc in uniq_codes]
+    if K == rk + 1:
+        prof_counts: dict[tuple[int, ...], int] = {}
+        for pf in profs:
+            prof_counts[pf] = prof_counts.get(pf, 0) + 1
+        g_ord = 1
+        for mc in prof_counts.values():
+            if mc > 1:
+                g_ord *= math.factorial(mc)
+        return g_ord
+
+    # Tolerance-cluster per-code leverages within identical stratum profiles (zero 0.xxxx5 rounding cliffs!)
+    code_lev = [float(np.linalg.norm(Qu[unit_codes == uc])) for uc in uniq_codes]
+    by_prof: dict[tuple[int, ...], list[int]] = {}
+    for k_idx in range(K):
+        by_prof.setdefault(profs[k_idx], []).append(k_idx)
+    buckets: list[list[int]] = []
+    bucket_of = [-1] * K
+    for members in by_prof.values():
+        members.sort(key=lambda ki: code_lev[ki])
+        cur_b = [members[0]]
+        for ki in members[1:]:
+            if abs(code_lev[ki] - code_lev[cur_b[-1]]) <= 1e-5:
+                cur_b.append(ki)
+            else:
+                bid = len(buckets)
+                buckets.append(cur_b)
+                for m in cur_b:
+                    bucket_of[m] = bid
+                cur_b = [ki]
+        bid = len(buckets)
+        buckets.append(cur_b)
+        for m in cur_b:
+            bucket_of[m] = bid
+    if all(len(b) == 1 for b in buckets):
+        return 1
+
+    # Stratum-centered representative coordinates directly from Qu for every active (stratum g, code k) pair!
+    pair_gk: list[tuple[int, int]] = []
+    pair_vec: list[np.ndarray] = []
+    pair_by_gk: dict[tuple[int, int], np.ndarray] = {}
+    for g_idx, grp in enumerate(groups):
+        if len(grp) == 0:
+            continue
+        gc = unit_codes[grp]
+        for k_idx, uc in enumerate(uniq_codes):
+            pos = np.flatnonzero(gc == uc)
+            if len(pos):
+                vec = Qu[grp[pos[0]]]
+                pair_gk.append((g_idx, k_idx))
+                pair_vec.append(vec)
+                pair_by_gk[(g_idx, k_idx)] = vec
+    if not pair_vec:
+        return 1
+    V_pair = np.vstack(pair_vec)
+    order_p = sorted(range(len(pair_gk)), key=lambda pi: (len(buckets[bucket_of[pair_gk[pi][1]]]), -float(np.linalg.norm(V_pair[pi]))))
+    basis_p: list[int] = []
+    R_v = V_pair.copy()
+    for pi in order_p:
+        nrm = float(np.linalg.norm(R_v[pi]))
+        if nrm > 1e-7:
+            basis_p.append(pi)
+            v_u = R_v[pi] / nrm
+            R_v = R_v - np.outer(R_v @ v_u, v_u)
+            if len(basis_p) == rk:
+                break
+    if len(basis_p) < rk:
+        return 1
+    basis_codes_uniq: list[int] = []
+    for pi in basis_p:
+        ki = pair_gk[pi][1]
+        if ki not in basis_codes_uniq:
+            basis_codes_uniq.append(ki)
+    cand_lists = [buckets[bucket_of[ki]] for ki in basis_codes_uniq]
+    prod_cands = 1
+    for cl in cand_lists:
+        prod_cands *= len(cl)
+    if prod_cands > 4096:
+        return 1
+    B_inv = np.linalg.inv(V_pair[basis_p])
+    code_inv = np.searchsorted(uniq_codes, unit_codes)
+    raw_code_rows = U_base[first_idx]
+    sym_cnt = 0
+    for imgs in itertools.product(*cand_lists):
+        if len(set(imgs)) < len(imgs):
+            continue
+        img_map = dict(zip(basis_codes_uniq, imgs))
+        tgt_rows = np.vstack([pair_by_gk[(pair_gk[pi][0], img_map[pair_gk[pi][1]])] for pi in basis_p])
+        A_map = B_inv @ tgt_rows
+        if float(np.max(np.abs(A_map.T @ A_map - np.eye(rk)))) > 1e-5:
+            continue
+        perm_k = [-1] * K
+        ok_bij = True
+        for b_members in buckets:
+            used = set()
+            for src_k in b_members:
+                active_gs = [g_idx for g_idx in range(len(groups)) if (g_idx, src_k) in pair_by_gk]
+                best_dst = -1
+                best_err = float("inf")
+                for dst_k in b_members:
+                    err = max(float(np.linalg.norm(pair_by_gk[(g_idx, src_k)] @ A_map - pair_by_gk[(g_idx, dst_k)])) for g_idx in active_gs)
+                    if err < best_err:
+                        best_err = err
+                        best_dst = dst_k
+                if best_err > 1e-5 or best_dst in used:
+                    ok_bij = False
+                    break
+                used.add(best_dst)
+                perm_k[src_k] = best_dst
+            if not ok_bij:
+                break
+        if not ok_bij:
+            continue
+        U_perm = raw_code_rows[np.asarray(perm_k)[code_inv]].astype(np.float64)
+        for grp in groups:
+            if len(grp) > 0:
+                U_perm[grp] -= U_perm[grp].mean(axis=0, keepdims=True)
+        resid = U_perm - Qu @ (Qu.T @ U_perm)
+        if float(np.linalg.norm(resid)) <= 1e-7 * uc_norm:
+            sym_cnt += 1
+    return max(sym_cnt, 1)
 
 
 def exact_permutation_space_info(
@@ -156,22 +397,11 @@ def exact_permutation_space_info(
                 if not np.array_equal(g_orig, g_neg):
                     neg_sym = False
                     break
-
     sym_order = 2 if neg_sym else 1
     if (not is_1d) and total >= 2:
-        # Exact label-symmetry subgroup order |G_sym| for q >= 2 omnibus designs:
-        # two category codes are interchangeable across all strata iff their stratum count profiles match identically.
-        uniq_codes = np.unique(unit_codes)
-        profiles: dict[tuple[int, ...], int] = {}
-        for uc in uniq_codes:
-            prof = tuple(int(np.sum(unit_codes[grp] == uc)) for grp in groups)
-            profiles[prof] = profiles.get(prof, 0) + 1
-        g_ord = 1
-        for mult_c in profiles.values():
-            if mult_c > 1:
-                g_ord *= math.factorial(mult_c)
-        if g_ord > 1 and total % g_ord == 0:
-            sym_order = g_ord
+        sym_order = _subspace_sym_order(U_base, unit_codes, groups)
+        if sym_order > 1 and total % sym_order != 0:
+            sym_order = 1
 
     b_orbit = total // sym_order
     b_nontrivial = max(b_orbit - 1, 0)
@@ -249,8 +479,11 @@ class StratifiedPermutationStream:
         self.blk_inv = info["blk_inv"]
         self.neg_symmetric = bool(info["neg_symmetric"])
         self.b_nontrivial = int(info["b_nontrivial"])
-        _raw_enum = int(info["b_exact"]) // (2 if info["neg_symmetric"] else 1)
-        self.b_enum_total = max(_raw_enum - 1, 0)
+        if self.is_1d:
+            _raw_enum = int(info["b_exact"]) // (2 if self.neg_symmetric else 1)
+            self.b_enum_total = max(_raw_enum - 1, 0)
+        else:
+            self.b_enum_total = self.b_nontrivial
 
         if self.mode == "between_block":
             n_blks = int(self.blk_inv.max()) + 1
@@ -265,14 +498,16 @@ class StratifiedPermutationStream:
         self.exact_complete = self.b_nontrivial <= 0
 
     def _canon_key(self, U_arr: np.ndarray) -> tuple:
-        Un = _scale_norm_mat(U_arr)
-        if self.neg_symmetric:
-            u = Un[:, 0]
-            m_u = float(np.mean(u))
-            k1 = tuple(np.round(u, 6).tolist())
-            k2 = tuple(np.round(2.0 * m_u - u, 6).tolist())
-            return k1 if k1 <= k2 else k2
-        return tuple(np.round(Un.ravel(), 6).tolist())
+        if self.is_1d:
+            Un = _scale_norm_mat(U_arr)
+            if self.neg_symmetric:
+                u = Un[:, 0]
+                m_u = float(np.mean(u))
+                k1 = tuple(np.round(u, 6).tolist())
+                k2 = tuple(np.round(2.0 * m_u - u, 6).tolist())
+                return k1 if k1 <= k2 else k2
+            return tuple(np.round(Un.ravel(), 6).tolist())
+        return _canon_subspace_key(U_arr, self.groups)
 
     def _enumerate_remaining(self) -> np.ndarray:
         t_codes = _encode_target_rows(self.U_base)

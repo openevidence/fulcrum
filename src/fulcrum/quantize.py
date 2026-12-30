@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import threading
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -15,25 +16,69 @@ from threadpoolctl import ThreadpoolController
 
 
 class _Pools:
-    """Pools of threads that are open now. While there are any, BLAS stays single-threaded."""
-    lock, open, limit = threading.Lock(), 0, None
+    """Pools of threads that are open now; active holds each open pool's BLAS cap and min(active) is enforced."""
+    lock = threading.Lock()
+    active: list[int] = []
+    det_depth: int = 0
+    base_limit = None
+    cur_limit = None
+    applied: int | None = None
+
+
+def _apply_blas_target_locked(target: int | None) -> None:
+    if target is None:
+        if _Pools.cur_limit is not None:
+            _Pools.cur_limit.restore_original_limits()
+            _Pools.cur_limit = None
+        if _Pools.base_limit is not None:
+            _Pools.base_limit.restore_original_limits()
+            _Pools.base_limit = None
+        _Pools.applied = None
+        return
+    if _Pools.base_limit is None:
+        _Pools.base_limit = _libraries().limit(limits=target, user_api="blas")
+        _Pools.cur_limit = None
+        _Pools.applied = target
+    elif target != _Pools.applied:
+        _Pools.cur_limit = _libraries().limit(limits=target, user_api="blas")
+        _Pools.applied = target
 
 
 @contextmanager
-def worker_pool(n: int):
-    """n threads, in each of which BLAS stays single-threaded (avoids OpenBLAS AVX-512 oversubscription)."""
+def _deterministic_blas():
+    """Keep main-thread BLAS single-threaded for 1..N-thread reproducibility while letting explicit worker_pool(..., blas_threads>1) override inside."""
     with _Pools.lock:
-        if _Pools.open == 0:
-            _Pools.limit = _libraries().limit(limits=1, user_api="blas")
-        _Pools.open += 1
+        _Pools.det_depth += 1
+        if not _Pools.active:
+            _apply_blas_target_locked(1)
+    try:
+        yield
+    finally:
+        with _Pools.lock:
+            _Pools.det_depth = max(0, _Pools.det_depth - 1)
+            if not _Pools.active:
+                _apply_blas_target_locked(1 if _Pools.det_depth > 0 else None)
+
+
+@contextmanager
+def worker_pool(n: int, blas_threads: int = 1):
+    """n threads, enforcing min(active blas_threads) across any nested pools to prevent BLAS oversubscription."""
+    lim = max(1, int(blas_threads))
+    with _Pools.lock:
+        _Pools.active.append(lim)
+        _apply_blas_target_locked(min(_Pools.active))
     try:
         with ThreadPoolExecutor(max_workers=n) as pool:
             yield pool
     finally:
         with _Pools.lock:
-            _Pools.open -= 1
-            if _Pools.open == 0:
-                _Pools.limit.restore_original_limits()
+            _Pools.active.remove(lim)
+            if _Pools.active:
+                _apply_blas_target_locked(min(_Pools.active))
+            elif _Pools.det_depth > 0:
+                _apply_blas_target_locked(1)
+            else:
+                _apply_blas_target_locked(None)
 
 
 def bounded_map(pool, max_in_flight: int, fn, items):
@@ -60,12 +105,59 @@ def _libraries() -> ThreadpoolController:
     return ThreadpoolController()
 
 
-def _cpu_worker_budget() -> int:
+def _available_memory_bytes() -> int:
+    """Return conservative available host/cgroup memory budget in bytes (Linux cgroup v2/v1 + /proc/meminfo)."""
+    limits: list[int] = []
+    try:
+        with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+            for ln in fh:
+                if ln.startswith("MemAvailable:"):
+                    limits.append(int(ln.split()[1]) * 1024)
+                    break
+    except OSError:
+        pass
+    try:
+        raw_max = Path("/sys/fs/cgroup/memory.max").read_text(encoding="utf-8").strip()
+        if raw_max.isdigit():
+            cg_max = int(raw_max)
+            cg_cur = int(Path("/sys/fs/cgroup/memory.current").read_text(encoding="utf-8").strip())
+            limits.append(max(cg_max - cg_cur, 1))
+    except (OSError, ValueError):
+        pass
+    try:
+        raw_v1 = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes").read_text(encoding="utf-8").strip()
+        if raw_v1.isdigit() and int(raw_v1) < (1 << 60):
+            cg_cur = int(Path("/sys/fs/cgroup/memory/memory.usage_in_bytes").read_text(encoding="utf-8").strip())
+            limits.append(max(int(raw_v1) - cg_cur, 1))
+    except (OSError, ValueError):
+        pass
+    return min(limits) if limits else (8 * 1024**3)
+
+
+def _cpu_worker_budget(n_threads: int | None = None) -> int:
+    """Resolve CPU worker count without an artificial 16-core cap (honors n_threads, FULCRUM_NUM_THREADS, OMP_NUM_THREADS, affinity)."""
+    if n_threads is not None:
+        n_req = int(n_threads)
+        if n_req < 1:
+            raise ValueError(f"n_threads must be >= 1, got {n_threads!r}")
+        return n_req
     try:
         avail = len(os.sched_getaffinity(0))
     except (AttributeError, OSError):
         avail = os.cpu_count() or 1
-    raw = os.environ.get("OMP_NUM_THREADS") or os.environ.get("OPENBLAS_NUM_THREADS")
+    omp_lim = os.environ.get("OMP_THREAD_LIMIT")
+    if omp_lim:
+        try:
+            lim_v = int(omp_lim)
+            if lim_v >= 1:
+                avail = min(avail, lim_v)
+        except ValueError:
+            pass
+    raw = (
+        os.environ.get("FULCRUM_NUM_THREADS")
+        or os.environ.get("OMP_NUM_THREADS")
+        or os.environ.get("OPENBLAS_NUM_THREADS")
+    )
     if raw:
         try:
             n = min(int(raw), avail)
@@ -73,7 +165,7 @@ def _cpu_worker_budget() -> int:
             n = avail
     else:
         n = avail
-    return max(1, min(n, 16))
+    return max(1, n)
 
 
 def _resolve_torch_device(device: str):

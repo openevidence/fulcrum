@@ -181,8 +181,13 @@ def test_v0200_input_sha256_provenance_and_zscored_adata_guard(tmp_path):
         warnings.simplefilter("always")
         r_z = fl.fit(adata, sample_key="donor", design="~ grp", contrast="grp", use_rep="X_pca", test_intrinsic=True, seed=0)
     msgs = [str(w.message) for w in wrec if issubclass(w.category, UserWarning)]
-    assert any("layer='counts'" in m and "layer='raw'" in m for m in msgs), f"Expected raw count source hint, got: {msgs}"
-    assert r_z.intrinsic_skipped_non_count is True
+    assert any("counts" in m for m in msgs), f"Expected raw count auto-select warning, got: {msgs}"
+    assert r_z.intrinsic_skipped_non_count is False and r_z.states is not None
+    adata_no_raw = ad.AnnData(X=X_z, obs=obs, obsm={"X_pca": Z})
+    with warnings.catch_warnings(record=True):
+        warnings.simplefilter("always")
+        r_z_no = fl.fit(adata_no_raw, sample_key="donor", design="~ grp", contrast="grp", use_rep="X_pca", test_intrinsic=True, seed=0)
+    assert r_z_no.intrinsic_skipped_non_count is True
 
     r_raw = fl.fit(adata, sample_key="donor", design="~ grp", contrast="grp", use_rep="X_pca", layer="raw", test_intrinsic=True, seed=0)
     r_cnt = fl.fit(adata, sample_key="donor", design="~ grp", contrast="grp", use_rep="X_pca", layer="counts", test_intrinsic=True, seed=0)

@@ -2,7 +2,7 @@ cff-version: 1.2.0
 message: "If you use Fulcrum in your research, please cite it using the metadata below (first author: Alexander Tarashansky; corresponding author: OpenEvidence)."
 title: "Fulcrum: Zero-Tuning Continuous Manifold Differential Abundance and Transcriptional State-Shift Inference"
 type: software
-version: "0.21.1"
+version: "0.22.0"
 date-released: "2026-12-30"
 license: MIT
 repository-code: "https://github.com/openevidence/fulcrum"

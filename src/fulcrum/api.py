@@ -2,7 +2,11 @@
 from __future__ import annotations
 from dataclasses import dataclass, replace
 import gc
+import ast
 import hashlib
+import json
+import os
+from pathlib import Path
 import time
 import warnings
 import numpy as np
@@ -19,7 +23,7 @@ from .forest import Forest, Look, bring_together
 from .glmm import build_design_matrix
 from .intrinsic import IntrinsicShiftResult, test_intrinsic_state_shift
 from .looks import together
-from .quantize import QuantizedManifold, _cpu_worker_budget, _resolve_torch_device, bounded_map, project_leaf_values_streaming, worker_pool
+from .quantize import QuantizedManifold, _available_memory_bytes, _cpu_worker_budget, _deterministic_blas, _resolve_torch_device, bounded_map, project_leaf_values_streaming, worker_pool
 from .trees import effective_depth
 
 TREES = 32                       # of populations: the more, the less a call hangs on chance (by the square root), and the longer it takes
@@ -100,6 +104,336 @@ class FulcrumResult:
         df["abs_t"] = np.abs(df["tstat"])
         df = df.sort_values(["fdr", "pval", "abs_t"], ascending=[True, True, False]).drop(columns=["abs_t"])
         return df.head(top_n).reset_index(drop=True)
+
+    def _summary_uns(self, expression_source: str | None = None) -> dict:
+        uns = {
+            "contrast_name": self.contrast_name,
+            "calibration_regime": self.calibration_regime,
+            "did_align": bool(self.did_align),
+            "n_leaves": int(self.n_leaves),
+            "q_star": float(self.q_star),
+            "pi0_hat": float(self.pi0_hat),
+            "c_hat_log2": float(self.c_hat_log2),
+            "tau_comp": float(self.tau_comp),
+            "elapsed_s": float(self.elapsed_s),
+            "p_min_attainable": float(self.p_min_attainable),
+            "design_underpowered_for_alpha": bool(self.design_underpowered_for_alpha),
+            "n_draws_used": int(self.n_draws_used),
+            "mc_se_q": float(self.mc_se_q),
+            "mc_se_lfdr": float(self.mc_se_lfdr),
+            "n_draws_capped": bool(self.n_draws_capped),
+            "reference_weight_share": float(self.reference_weight_share),
+            "intrinsic_skipped_non_count": bool(self.intrinsic_skipped_non_count),
+            "input_sha256": self.input_sha256,
+            "leaf_table": self.leaf_table.copy(),
+        }
+        if self.intrinsic_skipped_reason is not None:
+            uns["intrinsic_skipped_reason"] = str(self.intrinsic_skipped_reason)
+        if self.alt_reference_lfc_shift is not None:
+            uns["alt_reference_lfc_shift"] = float(self.alt_reference_lfc_shift)
+        if self.states is not None:
+            uns["state_n_draws_used"] = int(self.states.sets)
+            uns["state_communities"] = self.states.communities.copy()
+            uns["state_community_holds"] = self.states.holds.copy()
+            if expression_source is not None:
+                uns["expression_source"] = expression_source
+        if self.intrinsic is not None:
+            uns["state_n_draws_used"] = int(self.intrinsic.n_draws_used)
+            uns["state_mc_se"] = float(self.intrinsic.mc_se)
+            uns["state_n_draws_capped"] = bool(self.intrinsic.n_draws_capped)
+            uns["expression_source"] = self.intrinsic.expression_source
+            uns["exposure_norm_applied"] = bool(self.intrinsic.exposure_norm_applied)
+        return uns
+
+    def to_obs_df(self, index=None) -> pd.DataFrame:
+        """Per-cell abundance and state-shift results as a DataFrame (works seamlessly after backed='r' fits)."""
+        data: dict[str, np.ndarray] = {
+            "fulcrum_da_lfc": np.asarray(self.da_lfc),
+            "fulcrum_da_fdr": np.asarray(self.da_fdr),
+            "fulcrum_da_score": np.asarray(self.da_score),
+            "fulcrum_da_sig": np.asarray(self.da_sig, dtype=bool),
+            "fulcrum_leaf_id": np.asarray(self.manifold.cell_leaf_hard, dtype=np.int32),
+            "fulcrum_birth_index": np.asarray(self.birth_index),
+            "fulcrum_normal_disp": np.asarray(self.normal_disp),
+        }
+        if self.da_neglog10_p is not None:
+            data["fulcrum_da_neglog10_p"] = np.asarray(self.da_neglog10_p)
+        if self.state_score is not None:
+            data["fulcrum_state_score"] = np.asarray(self.state_score)
+            data["fulcrum_state_fdr"] = np.asarray(self.state_fdr)
+            data["fulcrum_state_sig"] = np.asarray(self.state_sig, dtype=bool)
+            data["fulcrum_state_mag"] = np.asarray(self.state_mag)
+        if self.state_doubt is not None:
+            data["fulcrum_state_doubt"] = np.asarray(self.state_doubt)
+        if self.state_community is not None:
+            data["fulcrum_state_community"] = np.asarray(self.state_community)
+        df = pd.DataFrame(data)
+        if index is not None:
+            df.index = pd.Index(index)
+        return df
+
+    def donor_leaf_counts(self) -> pd.DataFrame:
+        """Donor-by-leaf membership count table (D x M) from res.manifold.C_leaf."""
+        cols = [f"leaf_{i}" for i in range(self.manifold.C_leaf.shape[1])]
+        return pd.DataFrame(
+            np.asarray(self.manifold.C_leaf, dtype=np.float64),
+            index=pd.Index(self.manifold.donor_names.astype(str), name="sample"),
+            columns=cols,
+        )
+
+    def to_anndata(self, adata=None):
+        """Attach Fulcrum results to an in-memory AnnData, or build a lightweight in-memory AnnData for backed/None inputs."""
+        import anndata as ad
+
+        if adata is None:
+            out = ad.AnnData(obs=self.to_obs_df())
+        elif getattr(adata, "isbacked", False):
+            obs = adata.obs.copy()
+            res_obs = self.to_obs_df(index=obs.index)
+            for col in res_obs.columns:
+                obs[col] = res_obs[col].to_numpy()
+            out = ad.AnnData(obs=obs)
+            for k in adata.obsm.keys():
+                try:
+                    out.obsm[k] = np.asarray(adata.obsm[k])
+                except Exception:
+                    pass
+        else:
+            out = adata
+            res_obs = self.to_obs_df(index=out.obs.index)
+            for col in res_obs.columns:
+                out.obs[col] = res_obs[col].to_numpy()
+        out.uns["fulcrum"] = self._summary_uns()
+        return out
+
+    def to_nhood_anndata(self):
+        """Export a pertpy/miloR-style (D samples x M neighborhoods) AnnData carrying C_leaf, leaf_table, and overlap graph."""
+        import anndata as ad
+
+        M = int(self.manifold.C_leaf.shape[1])
+        leaf_idx = pd.Index([f"leaf_{i}" for i in range(M)], name="nhood")
+        obs = pd.DataFrame(
+            {"n_cells": np.asarray(self.manifold.donor_counts, dtype=np.int64)},
+            index=pd.Index(self.manifold.donor_names.astype(str), name="sample"),
+        )
+        var = self.leaf_table.copy().reset_index(drop=True)
+        if len(var) == M:
+            var.index = leaf_idx
+        nh = ad.AnnData(X=np.asarray(self.manifold.C_leaf, dtype=np.float64), obs=obs, var=var)
+        nh.varp["nhood_connectivities"] = sp.csr_matrix(np.asarray(self.manifold.gram_leaves, dtype=np.float64))
+        nh.uns["fulcrum"] = self._summary_uns()
+        return nh
+
+    def to_mudata(self, adata=None):
+        """Export a MuData({'rna': ..., 'milo': nhood_anndata}) container when optional `mudata` is installed."""
+        try:
+            import mudata as md
+        except ImportError as exc:
+            raise ImportError(
+                "Optional dependency 'mudata' is required for to_mudata() (`pip install mudata`). "
+                "You can call result.to_nhood_anndata() directly without mudata."
+            ) from exc
+        nh = self.to_nhood_anndata()
+        if adata is None:
+            return md.MuData({"milo": nh})
+        return md.MuData({"rna": self.to_anndata(adata), "milo": nh})
+
+    def save(self, path: str | os.PathLike) -> Path:
+        """Persist FulcrumResult losslessly to a self-contained directory (JSON + NPZ + CSV, zero pickle)."""
+        out = Path(path)
+        out.mkdir(parents=True, exist_ok=True)
+        meta = {
+            "format_version": 1,
+            "did_align": bool(self.did_align),
+            "contrast_name": self.contrast_name,
+            "calibration_regime": self.calibration_regime,
+            "n_leaves": int(self.n_leaves),
+            "q_star": float(self.q_star),
+            "pi0_hat": float(self.pi0_hat),
+            "c_hat_log2": float(self.c_hat_log2),
+            "tau_comp": float(self.tau_comp),
+            "elapsed_s": float(self.elapsed_s),
+            "p_min_attainable": float(self.p_min_attainable),
+            "design_underpowered_for_alpha": bool(self.design_underpowered_for_alpha),
+            "n_draws_used": int(self.n_draws_used),
+            "mc_se_q": float(self.mc_se_q),
+            "mc_se_lfdr": float(self.mc_se_lfdr),
+            "n_draws_capped": bool(self.n_draws_capped),
+            "reference_weight_share": float(self.reference_weight_share),
+            "alt_reference_lfc_shift": None if self.alt_reference_lfc_shift is None else float(self.alt_reference_lfc_shift),
+            "intrinsic_skipped_non_count": bool(self.intrinsic_skipped_non_count),
+            "intrinsic_skipped_reason": self.intrinsic_skipped_reason,
+            "input_sha256": self.input_sha256,
+            "manifold_n_eff_donor": float(self.manifold.n_eff_donor),
+            "has_states": self.states is not None,
+            "has_intrinsic": self.intrinsic is not None,
+        }
+        arrs: dict[str, np.ndarray] = {
+            "da_lfc": np.asarray(self.da_lfc),
+            "da_fdr": np.asarray(self.da_fdr),
+            "da_score": np.asarray(self.da_score),
+            "da_sig": np.asarray(self.da_sig, dtype=bool),
+            "birth_index": np.asarray(self.birth_index),
+            "normal_disp": np.asarray(self.normal_disp),
+            "m_leaf_centroids": np.asarray(self.manifold.leaf_centroids),
+            "m_leaf_iso_vars": np.asarray(self.manifold.leaf_iso_vars),
+            "m_leaf_masses": np.asarray(self.manifold.leaf_masses),
+            "m_cell_leaf_hard": np.asarray(self.manifold.cell_leaf_hard),
+            "m_donor_codes": np.asarray(self.manifold.donor_codes),
+            "m_donor_names": np.asarray(self.manifold.donor_names, dtype=str),
+            "m_donor_counts": np.asarray(self.manifold.donor_counts),
+            "m_cell_weights": np.asarray(self.manifold.cell_weights),
+            "m_C_leaf": np.asarray(self.manifold.C_leaf),
+            "m_C2_leaf": np.asarray(self.manifold.C2_leaf),
+            "m_kappa_leaf": np.asarray(self.manifold.kappa_leaf),
+            "m_gram_leaves": np.asarray(self.manifold.gram_leaves),
+        }
+        if self.manifold.origin is not None:
+            arrs["m_origin"] = np.asarray(self.manifold.origin)
+        if self.manifold.leaf_share is not None:
+            arrs["m_leaf_share"] = np.asarray(self.manifold.leaf_share)
+        for nm in ("da_neglog10_p", "state_score", "state_fdr", "state_sig", "state_mag", "state_doubt", "state_community", "gene_names"):
+            val = getattr(self, nm)
+            if val is not None:
+                arrs[nm] = np.asarray(val, dtype=str) if nm == "gene_names" else np.asarray(val)
+        if self.states is not None:
+            meta["states_sets"] = int(self.states.sets)
+            arrs["st_p"] = np.asarray(self.states.p)
+            arrs["st_doubt"] = np.asarray(self.states.doubt)
+            arrs["st_size"] = np.asarray(self.states.size)
+            arrs["st_community"] = np.asarray(self.states.community)
+            arrs["st_holds"] = np.asarray(self.states.holds)
+            meta["states_communities_dtypes"] = {c: str(dt) for c, dt in self.states.communities.dtypes.items()}
+            meta["states_genes_dtypes"] = {c: str(dt) for c, dt in self.states.genes.dtypes.items()}
+            self.states.communities.to_csv(out / "state_communities.csv", index=False)
+            self.states.genes.to_csv(out / "state_genes.csv", index=False)
+        if self.intrinsic is not None:
+            intr = self.intrinsic
+            meta["intrinsic_meta"] = {
+                "q_star": float(intr.q_star),
+                "calibration_regime": intr.calibration_regime,
+                "exposure_norm_applied": bool(intr.exposure_norm_applied),
+                "p_min_attainable": float(intr.p_min_attainable),
+                "design_underpowered_for_alpha": bool(intr.design_underpowered_for_alpha),
+                "n_draws_used": int(intr.n_draws_used),
+                "mc_se": float(intr.mc_se),
+                "n_draws_capped": bool(intr.n_draws_capped),
+                "expression_source": intr.expression_source,
+            }
+            for fn in ("leaf_f_stat", "leaf_pval", "leaf_fdr", "leaf_sig", "leaf_shift_mag",
+                       "cell_score", "cell_fdr", "cell_sig", "cell_shift_mag",
+                       "gene_tstat", "gene_lfc", "gene_pval", "gene_fdr"):
+                arrs[f"intr_{fn}"] = np.asarray(getattr(intr, fn))
+        self.leaf_table.to_csv(out / "leaf_table.csv", index=False)
+        np.savez_compressed(out / "arrays.npz", **arrs)
+        (out / "metadata.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        return out
+
+    @classmethod
+    def load(cls, path: str | os.PathLike) -> "FulcrumResult":
+        """Load a FulcrumResult previously saved with result.save(path)."""
+        src = Path(path)
+        meta = json.loads((src / "metadata.json").read_text(encoding="utf-8"))
+        leaf_table = pd.read_csv(src / "leaf_table.csv")
+        with np.load(src / "arrays.npz", allow_pickle=False) as z:
+            arrs = {k: z[k] for k in z.files}
+        qm = QuantizedManifold(
+            leaf_centroids=arrs["m_leaf_centroids"],
+            leaf_iso_vars=arrs["m_leaf_iso_vars"],
+            leaf_masses=arrs["m_leaf_masses"],
+            cell_leaf_hard=arrs["m_cell_leaf_hard"],
+            donor_codes=arrs["m_donor_codes"],
+            donor_names=arrs["m_donor_names"],
+            donor_counts=arrs["m_donor_counts"],
+            n_eff_donor=float(meta["manifold_n_eff_donor"]),
+            cell_weights=arrs["m_cell_weights"],
+            C_leaf=arrs["m_C_leaf"],
+            C2_leaf=arrs["m_C2_leaf"],
+            kappa_leaf=arrs["m_kappa_leaf"],
+            gram_leaves=arrs["m_gram_leaves"],
+            tree=None,
+            origin=arrs.get("m_origin"),
+            leaf_share=arrs.get("m_leaf_share"),
+        )
+        states = None
+        if meta.get("has_states"):
+            states = StateChanges(
+                p=arrs["st_p"],
+                doubt=arrs["st_doubt"],
+                size=arrs["st_size"],
+                community=arrs["st_community"],
+                communities=pd.read_csv(src / "state_communities.csv", dtype=meta.get("states_communities_dtypes")),
+                holds=arrs["st_holds"],
+                genes=pd.read_csv(src / "state_genes.csv", dtype=meta.get("states_genes_dtypes")),
+                sets=int(meta["states_sets"]),
+            )
+        intrinsic = None
+        if meta.get("has_intrinsic"):
+            im = meta["intrinsic_meta"]
+            intrinsic = IntrinsicShiftResult(
+                leaf_f_stat=arrs["intr_leaf_f_stat"],
+                leaf_pval=arrs["intr_leaf_pval"],
+                leaf_fdr=arrs["intr_leaf_fdr"],
+                leaf_sig=arrs["intr_leaf_sig"],
+                leaf_shift_mag=arrs["intr_leaf_shift_mag"],
+                cell_score=arrs["intr_cell_score"],
+                cell_fdr=arrs["intr_cell_fdr"],
+                cell_sig=arrs["intr_cell_sig"],
+                cell_shift_mag=arrs["intr_cell_shift_mag"],
+                gene_tstat=arrs["intr_gene_tstat"],
+                gene_lfc=arrs["intr_gene_lfc"],
+                gene_pval=arrs["intr_gene_pval"],
+                gene_fdr=arrs["intr_gene_fdr"],
+                q_star=float(im["q_star"]),
+                calibration_regime=im["calibration_regime"],
+                exposure_norm_applied=bool(im["exposure_norm_applied"]),
+                p_min_attainable=float(im["p_min_attainable"]),
+                design_underpowered_for_alpha=bool(im["design_underpowered_for_alpha"]),
+                n_draws_used=int(im["n_draws_used"]),
+                mc_se=float(im["mc_se"]),
+                n_draws_capped=bool(im["n_draws_capped"]),
+                expression_source=im["expression_source"],
+            )
+        return cls(
+            da_lfc=arrs["da_lfc"],
+            da_fdr=arrs["da_fdr"],
+            da_score=arrs["da_score"],
+            da_sig=arrs["da_sig"],
+            birth_index=arrs["birth_index"],
+            normal_disp=arrs["normal_disp"],
+            did_align=bool(meta["did_align"]),
+            contrast_name=meta["contrast_name"],
+            calibration_regime=meta["calibration_regime"],
+            n_leaves=int(meta["n_leaves"]),
+            q_star=float(meta["q_star"]),
+            pi0_hat=float(meta["pi0_hat"]),
+            c_hat_log2=float(meta["c_hat_log2"]),
+            tau_comp=float(meta["tau_comp"]),
+            elapsed_s=float(meta["elapsed_s"]),
+            leaf_table=leaf_table,
+            manifold=qm,
+            state_score=arrs.get("state_score"),
+            state_fdr=arrs.get("state_fdr"),
+            state_sig=arrs.get("state_sig"),
+            state_mag=arrs.get("state_mag"),
+            intrinsic=intrinsic,
+            gene_names=arrs.get("gene_names"),
+            p_min_attainable=float(meta["p_min_attainable"]),
+            design_underpowered_for_alpha=bool(meta["design_underpowered_for_alpha"]),
+            n_draws_used=int(meta["n_draws_used"]),
+            mc_se_q=float(meta["mc_se_q"]),
+            mc_se_lfdr=float(meta["mc_se_lfdr"]),
+            n_draws_capped=bool(meta["n_draws_capped"]),
+            reference_weight_share=float(meta["reference_weight_share"]),
+            alt_reference_lfc_shift=meta["alt_reference_lfc_shift"],
+            da_neglog10_p=arrs.get("da_neglog10_p"),
+            intrinsic_skipped_non_count=bool(meta["intrinsic_skipped_non_count"]),
+            intrinsic_skipped_reason=meta["intrinsic_skipped_reason"],
+            state_doubt=arrs.get("state_doubt"),
+            state_community=arrs.get("state_community"),
+            states=states,
+            input_sha256=meta.get("input_sha256", ""),
+        )
 
 
 def _compute_input_sha256(
@@ -380,6 +714,73 @@ def _by_name(qm: QuantizedManifold, names: np.ndarray) -> QuantizedManifold:
                    C2_leaf=qm.C2_leaf[order], kappa_leaf=qm.kappa_leaf[order])
 
 
+def _probe_is_raw_counts(M) -> bool:
+    """Fast backed-safe check whether M looks like a non-trivial non-negative integer raw UMI count matrix."""
+    if M is None or not hasattr(M, "shape") or len(M.shape) != 2 or M.shape[0] == 0 or M.shape[1] == 0:
+        return False
+    n_probe = min(int(M.shape[0]), 1024)
+    try:
+        sub = M[0:n_probe]
+    except Exception:
+        return False
+    arr = np.asarray(sub.data if sp.issparse(sub) else sub)
+    if arr.size == 0:
+        return False
+    if np.issubdtype(arr.dtype, np.floating):
+        if not (np.isfinite(arr).all() and (arr >= 0).all() and np.array_equal(arr, np.floor(arr))):
+            return False
+    elif np.issubdtype(arr.dtype, np.integer):
+        if int(np.min(arr)) < 0:
+            return False
+    else:
+        return False
+    nz = arr[arr != 0]
+    if nz.size == 0:
+        return False
+    if float(np.min(nz)) == 1.0 and float(np.max(nz)) == 1.0:
+        return False
+    return True
+
+
+def _extract_design_obs_columns(design: str, obs_columns, sample_key: str, block_key: str | None) -> list[str]:
+    """Extract only actual variable names referenced by Patsy formula AST (never string literals like reference='ctrl')."""
+    import patsy
+
+    col_set = set(obs_columns)
+    names: set[str] = set()
+    try:
+        desc = patsy.ModelDesc.from_formula(design)
+        for term in desc.rhs_termlist + desc.lhs_termlist:
+            for factor in term.factors:
+                code = getattr(factor, "code", "")
+                if not code:
+                    continue
+                try:
+                    tree = ast.parse(code, mode="eval")
+                    for node in ast.walk(tree):
+                        if isinstance(node, ast.Name):
+                            names.add(node.id)
+                        elif (
+                            isinstance(node, ast.Call)
+                            and isinstance(node.func, ast.Name)
+                            and node.func.id == "Q"
+                            and node.args
+                            and isinstance(node.args[0], ast.Constant)
+                            and isinstance(node.args[0].value, str)
+                        ):
+                            names.add(node.args[0].value)
+                except SyntaxError:
+                    if code in col_set:
+                        names.add(code)
+    except Exception:
+        import re
+        names.update(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", design))
+        names.update(m[1] for m in re.findall(r"""Q\(\s*(['"])([^'"]+)\1\s*\)""", design))
+    if block_key is not None:
+        names.add(block_key)
+    return [c for c in obs_columns if c in names and c != sample_key]
+
+
 def fit_arrays(
     Z: np.ndarray,
     sample_ids: np.ndarray,
@@ -399,6 +800,38 @@ def fit_arrays(
     expression_source: str = "X",
     allow_non_count: bool = False,
     labels: np.ndarray | None = None,
+    n_threads: int | None = None,
+) -> FulcrumResult:
+    """Core NumPy/SciPy API for Fulcrum (runs under deterministic single-thread BLAS for 1..N-thread reproducibility)."""
+    with _deterministic_blas():
+        return _fit_arrays_impl(
+            Z, sample_ids, sample_meta, design, contrast,
+            X_expr=X_expr, gene_names=gene_names, test_intrinsic=test_intrinsic, align=align, alpha=alpha,
+            n_draws=n_draws, seed=seed, device=device, sample_blocks=sample_blocks, exposure_norm=exposure_norm,
+            expression_source=expression_source, allow_non_count=allow_non_count, labels=labels, n_threads=n_threads,
+        )
+
+
+def _fit_arrays_impl(
+    Z: np.ndarray,
+    sample_ids: np.ndarray,
+    sample_meta: pd.DataFrame,
+    design: str = "~ condition",
+    contrast: str | np.ndarray | list[float] | None = None,
+    X_expr=None,
+    gene_names: np.ndarray | list[str] | None = None,
+    test_intrinsic: bool = False,
+    align: str = "auto",
+    alpha: float = 0.05,
+    n_draws: int | None = None,
+    seed: int = 0,
+    device: str = "auto",
+    sample_blocks: np.ndarray | list | None = None,
+    exposure_norm: str = "auto",
+    expression_source: str = "X",
+    allow_non_count: bool = False,
+    labels: np.ndarray | None = None,
+    n_threads: int | None = None,
 ) -> FulcrumResult:
     """
     Core NumPy/SciPy API for Fulcrum. Works directly on an embedding matrix Z (N, K),
@@ -456,8 +889,18 @@ def fit_arrays(
         if len(number) != len(Z_chk) or (number < 0).any():
             raise ValueError(f"labels must name the type of every cell: there are {len(number)} for {len(Z_chk)} cells, {int((number < 0).sum())} of them missing.")
         depth = effective_depth(np.bincount(donor))[0]
+        if len(types) >= len(Z_chk):
+            raise ValueError(
+                f"labels name {len(types)} types for {len(Z_chk)} cells (a sample has only {depth:.0f} cells in effect): "
+                "pass cell-type annotations rather than per-cell IDs, or leave labels out."
+            )
         if len(types) > depth:
-            raise ValueError(f"labels name {len(types)} types, but a sample has only {depth:.0f} cells (as they count in effect): name fewer types, or leave labels out.")
+            warnings.warn(
+                f"labels name {len(types)} types, exceeding the effective cells per sample ({depth:.0f}); "
+                "sparse types will be retained as unsplit single leaves without crashing.",
+                UserWarning,
+                stacklevel=2,
+            )
         number, first = pd.factorize(number[cells])
         labels, types = np.empty(len(cells), dtype=np.int64), types[first]
         labels[cells] = number
@@ -522,7 +965,7 @@ def fit_arrays(
     nuis_cols = [j for j in range(X.shape[1]) if j not in tset]
     X0 = X[:, nuis_cols]
 
-    Xt, D, threads = X[:, target_cols].astype(np.float64), len(donor_names), _cpu_worker_budget()
+    Xt, D, threads = X[:, target_cols].astype(np.float64), len(donor_names), (_cpu_worker_budget() if n_threads is None else _cpu_worker_budget(n_threads))
 
     torch_dev = _resolve_torch_device(device)
 
@@ -605,7 +1048,7 @@ def fit_arrays(
             X_expr = None
             gc.collect()
         if test is not None:
-            what_found = test.look(counts, part.cell_leaf_hard, part, look, stays=stay)
+            what_found = test.look(counts, part.cell_leaf_hard, part, look, stays=stay, threads=threads)
             looked_by_idx[look] = (part.cell_leaf_hard, {"state_p": what_found.p, "doubt": what_found.doubt, "expected": what_found.expected})
             if look == 0:
                 in_first = what_found
@@ -682,7 +1125,8 @@ def fit_arrays(
                      threads, torch_dev=torch_dev, look_of=trees.of)
         of_cells, told = np.zeros((len(donor), 3)), [k for k, v in enumerate(da.leaf_values) if v is not None]
         if told:
-            so_flight = 1 if torch_dev is not None else min(threads, 4)
+            so_mem = max(1, int((_available_memory_bytes() * 0.20) // max(len(donor) * 24, 1)))
+            so_flight = 1 if torch_dev is not None else max(1, min(threads, len(told), so_mem))
             with worker_pool(so_flight) as pool:
                 if so_flight == 1:
                     for k in told:
@@ -841,6 +1285,7 @@ def fit(
     copy: bool = False,
     label_key: str | None = None,
     allow_separate_latents: bool = False,
+    n_threads: int | None = None,
 ) -> FulcrumResult:
     """
     Drop-in AnnData API for zero-tuning continuous manifold DA and transcriptional state-shift testing.
@@ -855,25 +1300,45 @@ def fit(
     elif copy:
         adata = adata.copy()
 
+    _Z_auto: np.ndarray | None = None
     if use_rep is None:
-        for cand in ("X_pca", "X_latent", "X_scVI", "X_scvi", "X_harmony", "X_emb"):
+        _rep_cands = (
+            "X_pca", "X_latent", "X_scVI", "X_scvi", "X_scANVI",
+            "X_harmony", "X_pca_harmony", "X_integrated", "X_lsi", "X_emb",
+        )
+        for cand in _rep_cands:
             if cand in adata.obsm:
                 use_rep = cand
                 break
-        if use_rep is None and _from_pbx:
-            if adata.X is not None and adata.shape[0] > 1 and adata.shape[1] > 1:
-                adata.obsm["X_pca"] = compute_sparse_pca(adata.X, n_comps=30)
+        if use_rep is None:
+            _pca_src = None
+            if "counts" in adata.layers and _probe_is_raw_counts(adata.layers["counts"]):
+                _pca_src = adata.layers["counts"]
+            elif getattr(adata, "raw", None) is not None and _probe_is_raw_counts(adata.raw.X):
+                _pca_src = adata.raw.X
+            elif adata.X is not None and adata.shape[0] > 1 and adata.shape[1] > 1 and (_from_pbx or _probe_is_raw_counts(adata.X)):
+                _pca_src = adata.X
+            if _pca_src is not None and adata.shape[0] > 1 and _pca_src.shape[1] > 1:
+                _Z_auto = compute_sparse_pca(_pca_src, n_comps=30)
+                if not getattr(adata, "isbacked", False):
+                    adata.obsm["X_pca"] = _Z_auto
                 use_rep = "X_pca"
+                if not _from_pbx:
+                    warnings.warn(
+                        "No embedding found in adata.obsm; automatically computed 30-component log1p sparse PCA from raw counts.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
             elif "X_xy" in adata.obsm:
                 use_rep = "X_xy"
             elif "spatial" in adata.obsm:
                 use_rep = "spatial"
         if use_rep is None:
             raise KeyError(
-                "No embedding found in adata.obsm (checked X_pca, X_latent, X_scVI, X_harmony, X_emb). "
-                "Specify use_rep explicitly."
+                f"No embedding found in adata.obsm (checked {', '.join(_rep_cands)}). "
+                "Specify use_rep explicitly or supply raw counts for automatic PCA."
             )
-    if use_rep not in adata.obsm:
+    if _Z_auto is None and use_rep not in adata.obsm:
         raise KeyError(f"use_rep={use_rep!r} not found in adata.obsm ({list(adata.obsm.keys())})")
     if sample_key not in adata.obs:
         raise KeyError(f"sample_key={sample_key!r} not found in adata.obs")
@@ -882,18 +1347,21 @@ def fit(
     if label_key is not None and label_key not in adata.obs:
         raise KeyError(f"label_key={label_key!r} not found in adata.obs")
 
-    _Z_raw = np.asarray(adata.obsm[use_rep])
-    Z = _Z_raw if _Z_raw.dtype == np.float64 else _Z_raw.astype(np.float32, copy=False)
-    sample_ids = adata.obs[sample_key].astype(str).to_numpy()
+    _s_col = adata.obs[sample_key]
+    _n_na = int(_s_col.isna().sum())
+    if _n_na > 0:
+        raise ValueError(
+            f"sample_key={sample_key!r} contains {_n_na} missing (NaN) values; "
+            "filter or impute cells with missing sample IDs before calling fit()."
+        )
 
-    # Validate sample-level invariance of all covariates referenced in design and block_key
-    import re
-    tokens = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", design))
-    tokens.update(m[1] for m in re.findall(r"""Q\(\s*(['"])([^'"]+)\1\s*\)""", design))
-    if block_key is not None:
-        tokens.add(block_key)
-    design_obs_cols = [c for c in adata.obs.columns if c in tokens and c != sample_key]
-    grouped = adata.obs.groupby(sample_key, observed=True)
+    _Z_raw = _Z_auto if _Z_auto is not None else np.asarray(adata.obsm[use_rep])
+    Z = _Z_raw if _Z_raw.dtype == np.float64 else _Z_raw.astype(np.float32, copy=False)
+    sample_ids = _s_col.astype(str).to_numpy()
+
+    design_obs_cols = _extract_design_obs_columns(design, adata.obs.columns, sample_key, block_key)
+    obs_sub = adata.obs[[sample_key, *design_obs_cols]]
+    grouped = obs_sub.groupby(sample_key, observed=True)
     for col in design_obs_cols:
         nunq = grouped[col].nunique(dropna=False)
         if int(nunq.max()) > 1:
@@ -911,34 +1379,54 @@ def fit(
     gnames = None
     expr_source = "X"
     eff_exposure_norm = exposure_norm
-    if test_intrinsic or layer is not None:                          # counts also serve to compare abundance at the same sequencing depth
-        if layer is not None:
-            if layer == "raw" and "raw" not in adata.layers and getattr(adata, "raw", None) is not None:
+    _auto_selected_raw = False
+    if layer is not None:
+        if layer == "raw" and "raw" not in adata.layers and getattr(adata, "raw", None) is not None:
+            X_expr = adata.raw.X
+            gnames = adata.raw.var_names.to_numpy(dtype=str)
+            expr_source = "raw.X"
+        else:
+            if layer not in adata.layers:
+                raise KeyError(f"layer={layer!r} not found in adata.layers ({list(adata.layers.keys())})")
+            X_expr = adata.layers[layer]
+            gnames = adata.var_names.to_numpy(dtype=str)
+            expr_source = f"layers[{layer}]"
+    else:
+        _x_marked_log1p = (exposure_norm == "auto" and "log1p" in adata.uns)
+        _x_is_raw = (not _x_marked_log1p) and _probe_is_raw_counts(adata.X)
+        if not allow_non_count and not _x_is_raw:
+            if "counts" in adata.layers and _probe_is_raw_counts(adata.layers["counts"]):
+                X_expr = adata.layers["counts"]
+                gnames = adata.var_names.to_numpy(dtype=str)
+                expr_source = "layers[counts]"
+                _auto_selected_raw = True
+                warnings.warn(
+                    "adata.X appears log-normalized or non-count; automatically using raw integer counts from "
+                    "adata.layers['counts'] for depth equalization and expression testing. Pass layer='counts' explicitly to silence this warning.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+            elif getattr(adata, "raw", None) is not None and _probe_is_raw_counts(adata.raw.X):
                 X_expr = adata.raw.X
                 gnames = adata.raw.var_names.to_numpy(dtype=str)
                 expr_source = "raw.X"
-            else:
-                if layer not in adata.layers:
-                    raise KeyError(f"layer={layer!r} not found in adata.layers ({list(adata.layers.keys())})")
-                X_expr = adata.layers[layer]
-                gnames = adata.var_names.to_numpy(dtype=str)
-                expr_source = f"layers[{layer}]"
-        else:
+                _auto_selected_raw = True
+                warnings.warn(
+                    "adata.X appears log-normalized or non-count; automatically using raw integer counts from "
+                    "adata.raw.X for depth equalization and expression testing. Pass layer='raw' explicitly to silence this warning.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        if not _auto_selected_raw and test_intrinsic:
             X_expr = adata.X
             gnames = adata.var_names.to_numpy(dtype=str)
             expr_source = "X"
-            _alt_sources = []
-            if "counts" in adata.layers:
-                _alt_sources.append("layer='counts'")
-            if getattr(adata, "raw", None) is not None:
-                _alt_sources.append("layer='raw' (adata.raw.X)")
-            _alt_hint = f" Available raw count source(s): {', '.join(_alt_sources)}." if _alt_sources else ""
             if exposure_norm == "auto" and "log1p" in adata.uns:
                 eff_exposure_norm = "none"
                 if not allow_non_count:
                     warnings.warn(
-                        "adata.uns['log1p'] is present with adata.X in use (layer=None): skipping "
-                        f"intrinsic state-shift testing on log-transformed input.{_alt_hint} Pass layer='counts' "
+                        "adata.uns['log1p'] is present with adata.X in use (layer=None) and no raw counts layer found: "
+                        "skipping intrinsic state-shift testing on log-transformed input. Pass layer='counts' "
                         "with raw integer counts, exposure_norm='median_ratio' if adata.uns['log1p'] is stale "
                         "on integer counts, or allow_non_count=True to run anyway.",
                         UserWarning,
@@ -949,15 +1437,6 @@ def fit(
                     warnings.warn(
                         "adata.uns['log1p'] is present with adata.X in use (layer=None): skipping "
                         "fixed-point exposure normalization (allow_non_count=True).",
-                        UserWarning,
-                        stacklevel=2,
-                    )
-            elif not allow_non_count and _alt_sources and (sp.issparse(X_expr) or isinstance(X_expr, np.ndarray)):
-                _nc_x, _nc_why = _detect_non_count_matrix(X_expr)
-                if _nc_x:
-                    warnings.warn(
-                        f"adata.X appears scaled or non-count ({_nc_why}) while {_alt_hint.strip()} "
-                        "Pass that layer explicitly so Fulcrum uses raw integer counts for depth equalization and state-shift testing.",
                         UserWarning,
                         stacklevel=2,
                     )
@@ -981,6 +1460,7 @@ def fit(
         expression_source=expr_source,
         allow_non_count=allow_non_count,
         labels=None if label_key is None else adata.obs[label_key].to_numpy(),
+        n_threads=n_threads,
     )
 
     # Write results cleanly into adata.obs and adata.uns when not backed read-only
@@ -1019,9 +1499,9 @@ def fit(
             "mc_se_lfdr": res.mc_se_lfdr,
             "n_draws_capped": res.n_draws_capped,
             "reference_weight_share": res.reference_weight_share,
-            "intrinsic_skipped_non_count": res.intrinsic_skipped_non_count,
-            "intrinsic_skipped_reason": res.intrinsic_skipped_reason,
-            "alt_reference_lfc_shift": res.alt_reference_lfc_shift,
+            "intrinsic_skipped_non_count": bool(res.intrinsic_skipped_non_count),
+            **({"intrinsic_skipped_reason": str(res.intrinsic_skipped_reason)} if res.intrinsic_skipped_reason is not None else {}),
+            **({"alt_reference_lfc_shift": float(res.alt_reference_lfc_shift)} if res.alt_reference_lfc_shift is not None else {}),
             "leaf_table": res.leaf_table,
         }
         if res.states is not None:
@@ -1036,7 +1516,7 @@ def fit(
             adata.uns["fulcrum"]["state_n_draws_capped"] = res.intrinsic.n_draws_capped
             adata.uns["fulcrum"]["expression_source"] = res.intrinsic.expression_source
             adata.uns["fulcrum"]["exposure_norm_applied"] = res.intrinsic.exposure_norm_applied
-    if test_intrinsic and adata.X is not None and layer is None and exposure_norm == "auto" and "log1p" in adata.uns and not allow_non_count:
+    if test_intrinsic and X_expr is None and adata.X is not None and layer is None and exposure_norm == "auto" and "log1p" in adata.uns and not allow_non_count:
         res.intrinsic_skipped_non_count = True
         res.intrinsic_skipped_reason = "adata.uns['log1p'] is present with layer=None"
         if not getattr(adata, "isbacked", False) and "fulcrum" in adata.uns:

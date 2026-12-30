@@ -8,14 +8,14 @@ Fulcrum finds which cell populations change in abundance and which change their 
 
 ![Fulcrum overview: accuracy against existing methods, null calibration under unequal depth, optional cell-type labels, and million-cell memory scaling](figures/fulcrum_overview.png)
 
-*Overview figure. **A**, Mean AUPRC on 16 held-out cohorts (>1.5M cells, 160 planted studies) and false-alarm rate across 32 unchanged studies (reference blind benchmark measured on v0.19.0). **B**, False-alarm rates across donor shuffles, 3× read-depth gaps, and simulated multi-group controls with 95% Wilson intervals; on the 80 held-out donor shuffles, Fulcrum called 8 abundance false alarms (propeller called 4). **C**, Fulcrum, propeller, and edgeR given the same cell-type labels across 46 held-out public cohorts (4M cells, 273 studies), alongside label-free Fulcrum. **D**, Peak memory and run time on CPU with zero temporary disk files; only the lupus atlas is real data (in-memory 45.1 GiB reference measured on v0.19.0, where backed mode used 12.6 GiB with identical gene calls).*
+*Overview figure. **A**, Mean AUPRC on 16 held-out cohorts (>1.5M cells, 160 planted studies) and false-alarm rate across 32 unchanged studies (reference blind benchmark measured on v0.21.0). **B**, False-alarm rates across donor shuffles, 3× read-depth gaps, and simulated multi-group controls with 95% Wilson intervals; on the 80 held-out donor shuffles, Fulcrum called 8 abundance false alarms (propeller called 4). **C**, Fulcrum, propeller, and edgeR given the same cell-type labels across 46 held-out public cohorts (4M cells, 273 studies), alongside label-free Fulcrum. **D**, Peak memory and run time on CPU with zero temporary disk files; only the lupus atlas is real data (in-memory 45.1 GiB reference measured on v0.19.0, where backed mode used 12.6 GiB with identical gene calls).*
 
 ## Why Fulcrum
 
 - **Finds fine-grained changes without clusters.** Cluster-based pseudobulk methods miss rare subpopulations, continuous trajectories, and shifts inside a broad cell type. Fulcrum partitions cells across a multi-scale forest of randomized trees and tests every population at the donor level.
 - **Resists compositional closure.** When one large cell type expands sharply, neighborhood tests often flag most unchanged cells as depleted. Fulcrum anchors its baseline with a two-walker spectral gauge so unchanged populations stay centered at zero, and warns whenever the reference baseline is ambiguous.
 - **Separates abundance, sequencing depth, and gene expression.** When you pass raw counts, Fulcrum equalizes sequencing depth and donor cell counts across conditions before testing both abundance and per-population gene expression, keeping false alarms near 5% across unequal-depth controls.
-- **Scales to millions of cells on ordinary hardware.** Backed HDF5 inputs, a compact sparse count representation, a matrix-free donor-space solver, and optional compiled loops run a 1.26-million-cell, 30,000-gene lupus atlas in 17.1 GiB of RAM with zero temporary disk files.
+- **Scales to millions of cells on ordinary hardware.** Backed HDF5 inputs, a compact sparse count representation, a matrix-free donor-space solver, and optional compiled loops run a 1.26-million-cell, 30,000-gene lupus atlas in 17.3 GiB of RAM (50 min) and a 2,600-donor, 30,000-gene backed biobank in 2.8 GiB (5.4 min) with zero temporary disk files.
 
 ## Installation
 
@@ -74,13 +74,15 @@ res = fl.fit_arrays(
 
 ## Headline Results
 
+Reproduce all open benchmarks and negative controls: `python3 benchmarks/reproduce.py --quick` (self-contained, <1 min) or `python3 benchmarks/reproduce.py --all --data-dir ./data` (downloads public datasets).
+
 | Benchmark | Fulcrum | Reference / Comparator |
 |---|---|---|
-| Held-out abundance (16 cohorts, >1.5M cells) | **0.361** AUPRC, 0/32 unchanged nulls | propeller 0.279 AUPRC (2/32 unchanged; 4/80 vs 8/80 donor shuffles) |
-| Unequal-depth controls (100 3× thinned splits, Wilk & Kong) | **4%** abundance, **2%** expression alarms | Nominal 5% error rate (3-arm held-out depth: 0/16 both) |
+| Held-out abundance (16 cohorts, >1.5M cells) | **0.373** AUPRC, 0/32 unchanged nulls | propeller 0.279 AUPRC (2/32 unchanged; 4/80 vs 8/80 donor shuffles) |
+| Unequal-depth controls (100 3× thinned splits, Wilk & Kong) | **2%** abundance, **0%** expression alarms | Nominal 5% error rate (3-arm held-out depth: 0/16 abundance, 1/16 expression) |
 | Annotated cell types (46 public cohorts, 4M cells) | **0.649** AUPRC, **6%** false calls | propeller 0.614 AUPRC (32% false calls) |
 | Multi-group expression (simulated 3–4 arm controls) | **5%** null alarms, **100%** planted recall | Exact multi-group quadratic contrast |
-| Perez lupus atlas (1.26M cells, 274 donors, 30k genes) | **17.1 GiB** backed RAM, 0 temp files | 45.1 GiB in-memory (2.6× memory reduction) |
+| Perez lupus atlas (1.26M cells, 274 donors, 30k genes) | **17.3 GiB** backed RAM, 0 temp files | 45.1 GiB in-memory (2.6× memory reduction) |
 
 ## How It Works
 

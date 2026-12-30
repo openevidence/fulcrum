@@ -1,3 +1,20 @@
+## 0.22.0 - 2026-12-30
+
+### Biobank-Scale Backed Expression & Exact Subspace Orbits
+- **Compiled backed gene-count streaming & tiled expression solver (`10.71×` faster, `2.08×` lower RAM):** Added compiled Cython backed CSR/CSC accumulation (`accumulate`, `collect_extra`, `accumulate_tail`, `boundscheck=True` with upfront shape/bounds validation) and gene-tiled QR projection (`D * G > 2^20`), cutting backed `D = 2,600 × G = 30,172 × M = 8` expression inference from `3,498.5 s` (`5.80 GiB`) to `326.5 s` (`2.79 GiB`) with `0` flips and `150/150` planted gene recall.
+- **Exact continuous-spline & multi-group `O(q)` subspace orbits:** Upgraded `calibration.py` with stratum-centered Euclidean row clustering, leverage tolerance clustering, and irrational-offset integer lattice keys so continuous splines (`bs(age, df=2)`) and multi-stratum `q >= 2` designs remain exact under arbitrary `O(q)` rotations, while preserving exact `0`-flip `q == 1` role-swap symmetry.
+
+### Fast Exact All-Pairs Alignment (`H4-P3`)
+- **Compiled Cython leaf moments & unconditional Hölder dual-sandwich Sinkhorn (`leaf_moments_f32`, `align_tile_sor`):** Replaces pure-Python tiled alignment with exact compiled all-pairs alignment (`boundscheck=True` + Aitken overflow guards + high-`M` `tile_d` L3 floor), accelerating `D = 1,024, M = 32, labels = 16` by `12.56×` (`23.02 -> 1.83 s`), end-to-end `D = 1,024` `fit_arrays` by `5.02×` (`87.24 -> 17.37 s`) with `2.69×` lower RAM (`1,667 -> 619 MB`), and `D = 600` CI runtime by `3.13×` (`664 -> 212 s`), with `0` flips and `0.0` `CPU == CUDA` diff on NVIDIA L4.
+
+### Production Workflow, I/O & Reproducibility Upgrades
+- **High-core CPU scaling & `n_threads` (`FL-01`):** Removed the artificial 16-core worker cap, `min(threads, 4)` `spread_out` clamp, and `N >= 200k` single-flight cliff in favor of cgroup-v2/v1 + `/proc/meminfo` memory-budget sizing (`60`-vCPU verified, exact `1 == 4 == 8 == 16 == 60`-thread bit-exactness, nested `worker_pool` BLAS multiset lock).
+- **Automatic raw-count detection on standard Scanpy `AnnData` (`FL-02`):** When `layer=None` and `adata.X` holds `log1p`/normalized floats, `fit()` automatically selects raw integer counts from `adata.layers["counts"]` (or `adata.raw.X`) with an explicit `UserWarning` for both depth equalization and expression testing (`0/20` false alarms on `3×` unequal-depth Scanpy objects).
+- **Backed-mode exporters, `MuData` interop & lossless persistence (`FL-03`):** Added `FulcrumResult.to_obs_df()`, `donor_leaf_counts()`, `to_anndata()`, `to_nhood_anndata()`, optional `to_mudata()`, and zero-pickle `save()`/`FulcrumResult.load()` with HDF5-safe `write_h5ad()` round-trip (`TD-405`).
+- **Sequential `O(nnz)` backed HDF5 `CSC` fast path (`FL-05`):** Two-pass sequential column-chunk scan over HDF5 `CSC` datasets eliminates row-slicing decompression storms (`100k × 20k` `19.9M` nnz in `2.16 s`, 100% bit-exact vs `CSR`).
+- **`.pbx` duplicate-symbol disambiguation & CLI (`FL-07`–`FL-10`):** Disambiguates repeated Ensembl `gene/name` symbols (`Y_RNA`, `U3`, `U6`) via unique `gene/id` while refusing duplicate/empty `gene/id` with `PbxError`; preserves optional `cell/is_doublet` & `cell/doublet_prob` non-destructively (`TD-404`); supports fine-grained `label_key=` atlases, expanded `use_rep` auto-detection, AST formula-column extraction, and `fulcrum fit` CLI (`src/fulcrum/cli.py`).
+- **One-command public benchmark reproduction:** Added `benchmarks/reproduce.py` (`--quick` in `< 40 s` with zero downloads; `--all --data-dir ./data` downloading official public CELLxGENE Discover cohorts).
+
 ## 0.21.1 - 2026-12-30
 
 ### Surgical `.pbx` v1 duplicate-symbol disambiguation fix (zero solver/math changes)

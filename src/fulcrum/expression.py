@@ -25,6 +25,7 @@ from __future__ import annotations
 from .depth import anew
 
 import math
+import threading
 import warnings
 from collections import deque
 from dataclasses import dataclass
@@ -33,16 +34,19 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 from scipy.linalg import eigh as gen_eigh, solve_triangular
+from scipy.linalg.blas import ssyrk
 from scipy.optimize import nnls
 from scipy.special import digamma, expit, fdtr, fdtri, polygamma, stdtr, stdtrit
 
-from .calibration import StratifiedPermutationStream
+from .calibration import StratifiedPermutationStream, exact_permutation_space_info
 from .depth import lots, totals
 from .glmm import nuisance_basis
+from . import _stream
 from .hierarchy import lone_share, resolution_posterior, stopping_prior
 from ._packed import CompactCSR, ThinnedView
 from .quantize import _cpu_worker_budget, bounded_map, worker_pool
 
+_GENE_TILE = 4096
 SIZES = 1.0, 0.25                # variances of the log fold-changes that are looked for: one e-fold, as for abundance, or half of one
 TOGETHER = 2 ** 21               # numbers per array in the innermost loop: run time only. One thread is a third faster with less, but many threads would wait for each other after every step
 NEAR, DEGREE = 3.0, 6            # up to |t| = NEAR the sums over genes are taken by a polynomial of that degree (error below 1e-4 per gene), beyond it gene by gene: run time only
@@ -96,60 +100,98 @@ def variance_prior(ratio: np.ndarray, df: float) -> tuple[float, float]:
 
 class References:
     """The contrast x between donors in studies in which it means nothing: its values dealt out anew among the donors that are present, within strata. Supports 1D (q=1) and 2D (D, q)
-    multi-column contrasts with exact GL(q)-invariant canonical row-pattern coding."""
+    multi-column contrasts with exact GL(q)-invariant subspace orbits and coupled without-replacement conditional subset keys."""
 
     def __init__(self, x: np.ndarray, stratum: np.ndarray, alpha: float, rng: np.random.Generator, looks: int = 1):
         D, sets = len(x), math.ceil(25 * (1 - alpha) / alpha / looks)
         self.q = 1 if x.ndim == 1 else int(x.shape[1])
+        self._alpha = float(alpha)
+        str_i32 = np.asarray(stratum, dtype=np.int32)
         if self.q == 1:
-            x_key = x if x[0] <= x.mean() else -x                    # the same sets whichever side is called which
+            xm = float(np.mean(x)) if D else 0.0
+            nz = np.flatnonzero(np.abs(x - xm) > 1e-12 * max(float(np.ptp(x)) if D else 0.0, 1.0))
+            k0 = int(nz[0]) if len(nz) else 0
+            x_key = x if (D == 0 or x[k0] <= xm) else -x
+            dealt = StratifiedPermutationStream(x_key, str_i32, rng).draw_batch(sets)[0]
+            self.few = 1 > alpha * (len(dealt) + 1)
+            self.listed = np.argsort(np.argsort(x_key, kind="stable"), kind="stable") / max(D, 1)
+            if self.few:
+                self.numbers = rng.standard_normal((sets, D))
+            else:
+                self.numbers = np.empty(dealt.shape)
+                np.put_along_axis(self.numbers, np.lexsort((rng.random(dealt.shape), dealt)), np.broadcast_to(np.arange(D) / max(D, 1), dealt.shape), axis=1)
+            self._dealt = None
+            self._gauss = None
         else:
-            # Canonical GL(q)-invariant row equivalence classes ordered by first occurrence in canonical donor order!
-            # Use orthogonalized basis U_x so any invertible linear re-coding X @ A gives identical row patterns.
-            xc = x - x.mean(axis=0, keepdims=True)
-            U_x, sv_x, _ = np.linalg.svd(xc, full_matrices=False)
-            r_k = int((sv_x > 1e-10 * max(float(sv_x[0]) if len(sv_x) else 0.0, 1e-30)).sum())
-            P_x = U_x[:, :r_k] @ U_x[:, :r_k].T if r_k > 0 else np.zeros((D, D))
-            # Two donors have identical row in X iff their rows in the GL(q)-invariant projector P_x match!
-            key_arr = np.round(P_x, 8)
-            codes = np.full(D, -1, dtype=np.int64)
-            nxt = 0
-            for i in range(D):
-                if codes[i] >= 0:
-                    continue
-                same = np.all(np.abs(key_arr - key_arr[i]) <= 1e-6, axis=1)
-                codes[same] = nxt
-                nxt += 1
-            x_key = codes.astype(np.float64)
-        dealt = StratifiedPermutationStream(x_key, stratum, rng).draw_batch(sets)[0]
-        self.few = 1 > alpha * (len(dealt) + 1)
-        if self.few:
-            self.numbers = rng.standard_normal((sets, D)) if self.q == 1 else rng.standard_normal((sets, D, self.q))
-        else:
-            self.numbers = np.empty(dealt.shape)
-            np.put_along_axis(self.numbers, np.lexsort((rng.random(dealt.shape), dealt)), np.broadcast_to(np.arange(D) / D, dealt.shape), axis=1)
-        self.listed, self.stratum = np.argsort(np.argsort(x_key, kind="stable"), kind="stable") / D, stratum.astype(np.float64)
+            dealt = StratifiedPermutationStream(x, str_i32, rng).draw_batch(sets)[0]
+            self.few = 1 > alpha * (len(dealt) + 1)
+            n_ref = sets if self.few else len(dealt)
+            self._n_ref = int(n_ref)
+            self._dealt = dealt
+            self._sub_seed = int(rng.integers(0, 2 ** 31 - 1))
+            if self.few:
+                self.numbers = rng.standard_normal((n_ref, D, self.q))
+                self._gauss = self.numbers
+                self.listed = np.zeros(D, dtype=np.float64)
+            else:
+                # Derive coupled within-stratum donor rank keys directly from self._dealt (exact parent/child tree coupling & zero (n_ref, D, q) copy!)
+                proj_rng = np.random.default_rng(self._sub_seed ^ 0x3C3C3C3C)
+                proj_w = proj_rng.standard_normal(self.q)
+                h_base = x @ proj_w
+                h_dealt = dealt @ proj_w if n_ref > 0 else np.empty((0, D), dtype=np.float64)
+                str_step = float(np.ptp(h_base)) + 10.0 if D else 10.0
+                str_off = str_i32.astype(np.float64) * str_step
+                h_base_s = h_base + str_off
+                h_dealt_s = h_dealt + str_off[None, :]
+                self.listed = np.argsort(np.argsort(h_base_s, kind="stable"), kind="stable") / max(D, 1)
+                perm_rank = np.empty((n_ref, D), dtype=np.float64)
+                if n_ref > 0:
+                    np.put_along_axis(
+                        perm_rank,
+                        np.lexsort((rng.random(h_dealt_s.shape), h_dealt_s)),
+                        np.broadcast_to(np.arange(D, dtype=np.float64) / max(D, 1), h_dealt_s.shape),
+                        axis=1,
+                    )
+                self.numbers = perm_rank
+                self._gauss = None
+        self.stratum = np.asarray(stratum, dtype=np.float64)
+
+    def _ensure_gauss_q(self, D: int) -> np.ndarray:
+        if self._gauss is None:
+            g_rng = np.random.default_rng(self._sub_seed ^ 0x5A5A5A5A)
+            self._gauss = g_rng.standard_normal((self._n_ref, D, self.q))
+        return self._gauss
 
     def __call__(self, value: np.ndarray, present: np.ndarray) -> np.ndarray:
         """The values of the donors that are present as they are (first row), then in every reference set."""
-        at = np.flatnonzero(present)
+        present_b = np.asarray(present, dtype=bool)
         if self.q == 1:
+            at = np.flatnonzero(present_b)
             if self.few:
                 return np.vstack([value, self.numbers[:, at]])
+            out = np.empty((len(self.numbers) + 1, len(at)))
+            out[0] = value
             source = np.argsort(self.stratum[at] + self.listed[at], kind="stable")
             to = np.argsort(self.stratum[at] + self.numbers[:, at], axis=1, kind="stable")
-            out = np.empty((len(to) + 1, len(at)))
-            out[0] = value
             np.put_along_axis(out[1:], to, np.broadcast_to(value[source], to.shape), axis=1)
             return out
-        # Multi-column q >= 2: shape (1 + sets, len(at), q)
-        if self.few:
-            return np.concatenate([value[None, :, :], self.numbers[:, at, :]], axis=0)
+
+        if present_b.all():
+            src = self.numbers if self.few else self._dealt
+            return np.concatenate([value[None, :, :], src], axis=0)
+
+        at = np.flatnonzero(present_b)
+        str_sub = self.stratum[at].astype(np.int32)
+        info_sub = exact_permutation_space_info(value, str_sub, True)
+        b_orb_sub = int(info_sub["b_orbit"])
+        if self.few or (b_orb_sub <= int(1.0 / max(self._alpha, 1e-300)) + 1 and 1.0 > self._alpha * max(b_orb_sub, 1)):
+            g_arr = self._ensure_gauss_q(len(present_b))
+            return np.concatenate([value[None, :, :], g_arr[:, at, :]], axis=0)
         source = np.argsort(self.stratum[at] + self.listed[at], kind="stable")
         to = np.argsort(self.stratum[at] + self.numbers[:, at], axis=1, kind="stable")
-        out = np.empty((len(to) + 1, len(at), self.q))
+        out = np.empty((len(to) + 1, len(at), self.q), dtype=np.float64)
         out[0] = value
-        src_vals = value[source]                                     # (len(at), q)
+        src_vals = value[source]
         for s_i in range(len(to)):
             out[s_i + 1, to[s_i]] = src_vals
         return out
@@ -164,24 +206,32 @@ class Table:
     """
 
     def __init__(self, C: np.ndarray, profile: np.ndarray, held: np.ndarray, P: np.ndarray, W: np.ndarray, X0: np.ndarray, x: np.ndarray, references: References, order: np.ndarray):
-        self.sets, self.genes, T = 0, np.zeros(0, dtype=np.int64), C.sum(axis=1)
+        self.sets, self.genes, T = 0, np.zeros(0, dtype=np.int64), C.sum(axis=1, dtype=np.float64)
         self.q = 1 if x.ndim == 1 else int(x.shape[1])
         ok = T > 0
-        D, C, T, X_, held = int(ok.sum()), C[ok], T[ok], X0[ok], held[:, ok]
+        all_ok = bool(ok.all())
+        D = len(T) if all_ok else int(ok.sum())
+        C_ok = C if all_ok else C[ok]
+        T, X_, held = (T, X0, held) if all_ok else (T[ok], X0[ok], held[:, ok])
+        del C
         X_full = np.column_stack([np.ones(D), X_]) if X_.size else np.ones((D, 1))
+        self._X_full, self._B_cache = X_full, None
+        U0, _ = nuisance_basis(X_full, rtol=1e-10, full_matrices=False)
+        nf = D - U0.shape[1]
+        off0_col = (lambda A: A - U0 @ (U0.T @ A)) if U0.shape[1] else (lambda A: A.copy())
+        off0_row = (lambda R: R - (R @ U0) @ U0.T) if U0.shape[1] else (lambda R: R.copy())
         if self.q == 1:
             x_ = x[ok] - X_ @ np.linalg.lstsq(X_, x[ok], rcond=None)[0]
             if D < 4 or np.linalg.norm(x_) <= 1e-8 * math.sqrt(D):
                 return
             if np.square(x_).max() > 0.5 * np.square(x_).sum():
                 return                                               # one donor is most of the contrast: nothing in the data tells a change from an unusual donor
-            _, B = nuisance_basis(X_full, rtol=1e-10, full_matrices=True)
-            nf, V = B.shape[1], references(x[ok], ok) @ B
-            length = np.linalg.norm(V, axis=1)
+            V_D = off0_row(np.asarray(references(x[ok], ok), dtype=np.float64))
+            length = np.linalg.norm(V_D, axis=1)
             self.good = length > 1e-8 * math.sqrt(D)
             if nf < 3 or not self.good[0]:
                 return
-            V, length = V[self.good] / length[self.good, None], length[self.good]
+            V_D, length = V_D[self.good] / length[self.good, None], length[self.good]
         else:
             x_ = x[ok] - X_full @ np.linalg.lstsq(X_full, x[ok], rcond=None)[0]
             if D < self.q + 3:
@@ -192,194 +242,438 @@ class Table:
             # GL(q)-invariant maximum donor contrast leverage h_d = ||U_x[d]||^2; abstain if any single donor holds >= 2/3 (singleton arm!)
             if float(np.sum(U_x * U_x, axis=1).max()) >= 2.0 / 3.0 - 1e-12:
                 return
-            _, B = nuisance_basis(X_full, rtol=1e-10, full_matrices=True)
-            nf = B.shape[1]
             if nf < self.q + 2:
                 return
-            raw_sets = references(x[ok], ok)                         # (1 + sets, D, q)
-            V_raw = np.einsum("sdq,di->siq", raw_sets, B)            # (1 + sets, nf, q)
-            good = np.zeros(len(V_raw), dtype=bool)
-            V_list = []
-            len_list = []
-            for s_i in range(len(V_raw)):
-                u_s, sv_s, _ = np.linalg.svd(V_raw[s_i], full_matrices=False)
-                if len(sv_s) == self.q and float(sv_s[-1]) > 1e-8 * math.sqrt(D):
-                    good[s_i] = True
-                    V_list.append(u_s)                               # (nf, q) orthonormal columns
-                    len_list.append(math.sqrt(float(np.mean(sv_s * sv_s))))
+            raw_sets = np.asarray(references(x[ok], ok), dtype=np.float64)     # (1 + sets, D, q)
+            if U0.shape[1]:
+                V_raw = raw_sets - np.einsum("dr,srq->sdq", U0, np.einsum("di,sdq->siq", U0, raw_sets))
+            else:
+                V_raw = raw_sets
+            u_all, sv_all, _ = np.linalg.svd(V_raw, full_matrices=False)
+            good = (sv_all.shape[1] == self.q) & (sv_all[:, -1] > 1e-8 * math.sqrt(D))
             self.good = good
             if not self.good[0]:
                 return
-            V = np.stack(V_list, axis=0)                             # (S, nf, q)
-            length = np.asarray(len_list, dtype=np.float64)
+            V_D = u_all[good]                                                  # (S, D, q) orthonormal columns in col(U0)^perp
+            length = np.sqrt(np.mean(sv_all[good] * sv_all[good], axis=1))
         depth, total, f = float(np.median(T)), float(P.sum()), np.float32
-        p, c, reach = P / total, W / total * depth, T / depth        # profile; variance of a gene's count in a donor of that depth; depth of a donor in units of it
-        some = np.flatnonzero((c > 1e-9 * p * depth) & (C[np.square(B).sum(axis=1) > 1e-9].max(axis=0, initial=0.0) > 0))      # seen in donors of which the design leaves something
+        p, c, reach = P / total, W / total * depth, T / depth                  # profile; variance of a gene's count in a donor of that depth; depth of a donor in units of it
+        u2_0 = np.square(U0).sum(axis=1)
+        own_d = np.maximum(1.0 - u2_0, 0.0)
+        own_pos = own_d > 1e-9
+        c_max = C_ok.max(axis=0, initial=0.0) if bool(own_pos.all()) else C_ok[own_pos].max(axis=0, initial=0.0)
+        some = np.flatnonzero((c > 1e-9 * p * depth) & (c_max > 0))            # seen in donors of which the design leaves something
         some, G = some[np.argsort(order[some], kind="stable")], len(some)
         if G < 2:
             return
-        c, m, B32 = c[some], p[some] * depth, B.T.astype(f)
+        c, m, U0_32 = c[some], p[some] * depth, U0.astype(f)
+        r_inv = 1.0 / reach
+        r_inv32 = r_inv.astype(f)
+        all_some = (G == C_ok.shape[1]) and bool(np.array_equal(some, np.arange(G)))
+        tile_g = G if D * G <= (1 << 20) else _GENE_TILE
+        seen = np.empty((D, G), dtype=f)
+        for g0 in range(0, G, tile_g):
+            g1 = min(g0 + tile_g, G)
+            blk = C_ok[:, g0:g1] if all_some else C_ok[:, some[g0:g1]]
+            np.multiply(blk.astype(f, copy=False), r_inv32[:, None], out=seen[:, g0:g1])
+        del C_ok
         there = held.sum(axis=1) > 0
-        seen, profile, held = (C[:, some] / reach[:, None]).astype(f), profile[there][:, some], held[there]          # counts of the donors, for that depth, and of the leaves
-        part = held / T                                              # of a donor's molecules that is in every leaf
-        few = B.T @ ((np.eye(D) - part.T @ (held / held.sum(axis=1)[:, None])) / reach) @ B          # covariance of what is compared, from counting; that from differences between donors is 1
-        noise, best = c * np.trace(few) / nf, np.argsort(-m, kind="stable")[:ENOUGH]
-        # What a donor's own cells lead to expect: the profiles of their leaves. The profile of a leaf is that of its cells after what each donor makes more or less of has been taken out of them,
-        # as far as counting does not explain it: a two-way fit of leaves and donors by turns. Else donors who have many cells in a leaf would be compared with themselves, the more so the more
-        # the sides differ in abundance, and in genes of one leaf otherwise than in those of all. If the turns end early, less is left of the donors than is taken for granted: that is safe
-        expected = lambda makes: depth * (part.T.astype(f) @ (profile / (held.astype(f) @ makes)))
-        between = lambda own: max(variance_trend(np.square(B32 @ (seen[:, best] - own[:, best])).sum(axis=0, dtype=np.float64) / nf, noise[best], m[best] ** 2), 1e-12)
-        own, chance = expected(np.ones((D, G), dtype=f)), (c / m / reach[:, None]).astype(f)         # chance: variance from counting per molecule that is expected
-        b = between(own)
-        for _ in range(20 if len(held) > 1 else 0):
-            before, own = own, expected((seen * f(b) + chance) / (own * f(b) + chance))
-            b = between(own)
-            if (np.abs(own - before) <= 0.01 * m).all():
-                break
-        # donors differ by factors: beyond the level at which that outweighs counting in all of them, c x / (m reach) = 4 b x^2, genes are compared on the scale of the logarithm, on which
-        # their variance does not depend on their level, below it as they are (Ahlmann-Eltze and Huber 2023); in units of counts at the gene's mean. Counting noise lowers the mean of a
-        # logarithm, which is put right
+        profile, held = profile[there][:, some], held[there]                   # counts of the donors, for that depth, and of the leaves
+        part = held / T                                                        # of a donor's molecules that is in every leaf
+        F_sub = (part / np.sqrt(held.sum(axis=1)[:, None] / depth)).T          # (D, L_v)
+        F_perp = off0_col(F_sub)
+        tr_few = max(float(own_d @ r_inv - np.square(F_perp).sum()), 0.0)
+        if U0.shape[1]:
+            M_r0 = (U0.T * r_inv) @ U0
+            few_diag = r_inv * (1.0 - 2.0 * u2_0) + np.einsum("dp,pq,dq->d", U0, M_r0, U0) - np.square(F_perp).sum(axis=1)
+        else:
+            few_diag = r_inv - np.square(F_perp).sum(axis=1)
+        noise, best = c * tr_few / nf, np.argsort(-m, kind="stable")[:ENOUGH]
+        # Implicit rank-L_v two-way fit of leaves and donors: keeps only L_own = profile / denom ((L_v, G), ~2 MB vs 628 MB!)
+        part_T32_d, held32 = f(depth) * part.T.astype(f), held.astype(f)
+        cm32 = (c / m).astype(f)
+
+        def between_factor(L_fac):
+            diff_b = seen[:, best] - (part_T32_d @ L_fac[:, best])
+            if U0_32.shape[1]:
+                diff_b -= U0_32 @ (U0_32.T @ diff_b)
+            return max(variance_trend(np.square(diff_b).sum(axis=0, dtype=np.float64) / nf, noise[best], m[best] ** 2), 1e-12)
+
+        L_own = profile / (held32 @ np.ones((D, 1), dtype=f))
+        b = between_factor(L_own)
+        if len(held) > 1:
+            denom = np.empty((len(held), G), dtype=f)
+            tol_m = 0.01 * m
+            for _ in range(20):
+                bf = f(b)
+                for g0 in range(0, G, tile_g):
+                    g1 = min(g0 + tile_g, G)
+                    o_t = part_T32_d @ L_own[:, g0:g1]
+                    ch_t = np.outer(r_inv32, cm32[g0:g1])
+                    mk_t = (seen[:, g0:g1] * bf + ch_t) / (o_t * bf + ch_t)
+                    denom[:, g0:g1] = held32 @ mk_t
+                L_prev, L_own = L_own, profile / denom
+                b = between_factor(L_own)
+                dL = L_own - L_prev
+                conv = True
+                for g0 in range(0, G, tile_g):
+                    g1 = min(g0 + tile_g, G)
+                    if not (np.abs(part_T32_d @ dL[:, g0:g1]) <= tol_m[g0:g1]).all():
+                        conv = False
+                        break
+                if conv:
+                    break
+            del denom, L_prev, dL
         shift = c / m / (4 * b * float(reach.min()))
-        seen += f(0.5) * chance * (own / (own + shift.astype(f)))
-        seen, own = (np.log1p(np.multiply(a, (1 / shift).astype(f), out=a), out=a) for a in (seen, own))
-        seen -= own
-        Q = (B32 @ seen) * (m + shift).astype(f)
+        inv_shift32, shift32 = (1 / shift).astype(f), shift.astype(f)
+        for g0 in range(0, G, tile_g):
+            g1 = min(g0 + tile_g, G)
+            s_t = seen[:, g0:g1]
+            o_t = part_T32_d @ L_own[:, g0:g1]
+            ch_t = np.outer(r_inv32, cm32[g0:g1])
+            s_t += f(0.5) * ch_t * (o_t / (o_t + shift32[g0:g1]))
+            np.multiply(s_t, inv_shift32[g0:g1], out=s_t)
+            np.log1p(s_t, out=s_t)
+            np.multiply(o_t, inv_shift32[g0:g1], out=o_t)
+            np.log1p(o_t, out=o_t)
+            s_t -= o_t
+        del L_own
+        if U0_32.shape[1]:
+            seen -= U0_32 @ (U0_32.T @ seen)
+        seen *= (m + shift).astype(f)
+        Q = seen
         spread = c + b * m * m
         for _ in range(100):
-            # a shift that all genes of a donor have in common is no change of any: the donor's scale. Genes count by how little they vary themselves: where some rise all others fall in
-            # proportion, and the shift is that of the many, not of the few that move (the likeliest one if the genes' deviations are Student's)
             shifts = Q @ (m / spread).astype(f) / float(m @ (m / spread))
+            if U0_32.shape[1]:
+                shifts -= U0_32 @ (U0_32.T @ shifts)
             Q -= np.outer(shifts, m).astype(f)
             ss = np.square(Q).sum(axis=0, dtype=np.float64)
             b = variance_trend(ss / nf, noise, m * m, b)
             e = np.maximum(noise + b * m * m, 1e-300)
-            differ = ss > nf * np.square(1e-5 * m)                   # more than rounding leaves: a gene that is the same in all donors tells nothing of how genes vary
+            differ = ss > nf * np.square(1e-5 * m)
             if differ.sum() < 2:
-                return                                               # the donors are the same
+                return
             s0, d0 = variance_prior((ss / nf / e)[differ], float(nf))
             spread = np.maximum((d0 * s0 * e + ss) / (d0 + nf), noise)
-            if np.abs(shifts).max() < 1e-4:                          # a hundredth of a per cent
+            if np.abs(shifts).max() < 1e-4:
                 break
-        square = lambda a, S: np.einsum("si,ij,sj->s", a, S, a, optimize=True)
-        over_genes = lambda w: ((Q * w.astype(f)) @ Q.T).astype(np.float64)
-        # Estimate contrast-blind donor variances `each` & covariance `among` FIRST so Ledoit-Wolf whitens off-diagonal donor correlation without overfitting heteroscedastic donor diagonal!
+        # Contrast-blind donor variances `each` via exact diagonal of over_genes(weight_v) (zero (D, D) GEMM!)
         even = np.minimum(1.0, fdtri(nf, d0, 1 - 1 / G) * s0 * nf * e / np.maximum(ss, 1e-300)) / e
         weight_v = even * m * m / e
-        if references.few:                                           # directions drawn at random stand for the contrast if donors are alike: then none has a variance of its own
+        if references.few:
             each = np.ones(D)
         else:
-            each = self.variances(over_genes(weight_v) - float(weight_v @ c) * few, B, 2 * float(np.square(weight_v) @ (noise * (2 * e - noise))), 2 * float(np.square(weight_v * ss).sum()) / float(weight_v @ ss) ** 2)
-        among = (B.T * each) @ B
-        # Ledoit-Wolf shrinkage of K toward the heteroscedastic donor covariance target (mu_a * among), whitening ONLY genuine off-diagonal donor-donor correlation!
+            q2_wv = np.zeros(D, dtype=np.float64)
+            for g0 in range(0, G, tile_g):
+                g1 = min(g0 + tile_g, G)
+                q2_wv += np.square(Q[:, g0:g1]).astype(np.float64) @ weight_v[g0:g1]
+            left_var_d = q2_wv - float(weight_v @ c) * few_diag
+            chance_v = 2 * float(np.square(weight_v) @ (noise * (2 * e - noise)))
+            weak_v = 2 * float(np.square(weight_v * ss).sum()) / float(weight_v @ ss) ** 2
+            each = self._variances_u0(left_var_d, U0, chance_v, weak_v)
+        # Exact Woodbury square-root inverse of among = B^T diag(each) B on col(U0)^perp:
+        # (B^T D_e B)^{-1} = B^T D_e^{-1/2} P_e D_e^{-1/2} B where P_e = I_D - W0_tilde W0_tilde^T
         weight = np.square(m / spread)
-        K = over_genes(weight)
-        ev_a, U_a = np.linalg.eigh(0.5 * (among + among.T))
-        inv_half_a = (U_a / np.sqrt(np.maximum(ev_a, 1e-12))) @ U_a.T
-        K_std = inv_half_a @ K @ inv_half_a
-        mu, k2 = float(np.trace(K_std)) / nf, float((K_std * K_std).sum())
-        uneven = k2 - nf * mu * mu
-        Q_std = inv_half_a @ Q.astype(np.float64)
-        ss_std = np.square(Q_std).sum(axis=0)
-        rho = max(min(max(float(np.square(weight * ss_std).sum()) - k2 / G, 0.0) / uneven, 1.0) if uneven > 0 else 1.0, 1e-6)
-        C_shrunk = (1 - rho) * K_std + rho * mu * np.eye(nf)
-        tr1_a = max(float(np.trace(among)), 1e-12)
-        tr2_a = max(float(np.sum(among * among)), 1e-12)
+        inv_e = 1.0 / each
+        inv_sqrt_e = np.sqrt(inv_e)
+        if U0.shape[1]:
+            U0_e = U0 * inv_sqrt_e[:, None]
+            L_e = np.linalg.cholesky(U0_e.T @ U0_e)
+            W0_tilde = solve_triangular(L_e, U0_e.T, lower=True).T
+            proj_e = lambda M_in: M_in - W0_tilde @ (W0_tilde.T @ M_in)
+        else:
+            W0_tilde = np.zeros((D, 0), dtype=np.float64)
+            proj_e = lambda M_in: M_in
+        ss_std = np.empty(G, dtype=np.float64)
+        W0_isq = (W0_tilde * inv_sqrt_e[:, None]).T
+        inv_e32 = inv_e.astype(f)
+        W0_isq32 = W0_isq.astype(f)
+        if G < D:
+            for g0 in range(0, G, tile_g):
+                g1 = min(g0 + tile_g, G)
+                Qt_g = Q[:, g0:g1].astype(np.float64)
+                s_g = inv_e @ np.square(Qt_g)
+                if W0_isq.shape[0]:
+                    s_g -= np.square(W0_isq @ Qt_g).sum(axis=0)
+                ss_std[g0:g1] = np.maximum(s_g, 0.0)
+            # Exact low-rank Woodbury path when G < D: O(D G^2) instead of O(D^3)!
+            Qw = proj_e(inv_sqrt_e[:, None] * Q.astype(np.float64)) * np.sqrt(weight)[None, :]
+            Gw = Qw.T @ Qw
+            mu, k2 = float(np.trace(Gw)) / nf, float((Gw * Gw).sum())
+            uneven = k2 - nf * mu * mu
+            rho = max(min(max(float(np.square(weight * ss_std).sum()) - k2 / G, 0.0) / uneven, 1.0) if uneven > 0 else 1.0, 1e-6)
+            alpha_w, beta_w = 1.0 - rho, rho * mu
+            if alpha_w <= 0.0 or beta_w <= 0.0:
+                def solve_c(Z_in):
+                    return Z_in / max(beta_w, 1e-300)
+            else:
+                M_g = np.eye(G, dtype=np.float64) + (alpha_w / beta_w) * (0.5 * (Gw + Gw.T))
+                L_g = np.linalg.cholesky(M_g)
+                def solve_c(Z_in):
+                    QtZ = Qw.T @ Z_in
+                    Y_g = solve_triangular(L_g.T, solve_triangular(L_g, QtZ, lower=True), lower=False)
+                    return (Z_in - (alpha_w / beta_w) * (Qw @ Y_g)) / beta_w
+        else:
+            # Fused L3-tiled symmetric ssyrk + ss_std: zero (D, G) weight temporary and 2x fewer FLOPs!
+            K_up = np.zeros((D, D), dtype=f, order="F")
+            sqrt_w32 = np.sqrt(weight).astype(f)
+            for g0 in range(0, G, tile_g):
+                g1 = min(g0 + tile_g, G)
+                Qt_g = Q[:, g0:g1].astype(np.float64)
+                s_g = inv_e @ np.square(Qt_g)
+                if W0_isq.shape[0]:
+                    s_g -= np.square(W0_isq @ Qt_g).sum(axis=0)
+                ss_std[g0:g1] = np.maximum(s_g, 0.0)
+                Qt_w = np.asfortranarray(Q[:, g0:g1] * sqrt_w32[g0:g1])
+                K_up = ssyrk(alpha=1.0, a=Qt_w, beta=1.0, c=K_up, trans=0, lower=0, overwrite_c=1)
+                del Qt_w
+            K_D = K_up.astype(np.float64)
+            del K_up
+            il_a, il_b = np.tril_indices(D, -1)
+            K_D[il_a, il_b] = K_D[il_b, il_a]
+            K_tilde = proj_e(inv_sqrt_e[:, None] * K_D) * inv_sqrt_e[None, :]
+            if W0_tilde.shape[1]:
+                K_tilde -= (K_tilde @ W0_tilde) @ W0_tilde.T
+            K_tilde = 0.5 * (K_tilde + K_tilde.T)
+            del K_D
+            mu, k2 = float(np.trace(K_tilde)) / nf, float((K_tilde * K_tilde).sum())
+            uneven = k2 - nf * mu * mu
+            rho = max(min(max(float(np.square(weight * ss_std).sum()) - k2 / G, 0.0) / uneven, 1.0) if uneven > 0 else 1.0, 1e-6)
+            C_mat = (1.0 - rho) * K_tilde
+            C_mat.ravel()[:: D + 1] += rho * mu
+            del K_tilde
+            try:
+                L_c = np.linalg.cholesky(C_mat)
+                del C_mat
+                def solve_c(Z_in):
+                    return solve_triangular(L_c.T, solve_triangular(L_c, Z_in, lower=True), lower=False)
+            except np.linalg.LinAlgError:
+                def solve_c(Z_in, _C=C_mat):
+                    return np.linalg.solve(_C, Z_in)
+
+        def whiten_cols(RHS_D):
+            Z_in = proj_e(inv_sqrt_e[:, None] * RHS_D)
+            Y_sol = solve_c(Z_in)
+            return off0_col(inv_sqrt_e[:, None] * proj_e(Y_sol))
+
+        tr1_a = max(float(each @ own_d), 1e-12)
+        if U0.shape[1]:
+            U0_de = (U0.T * each) @ U0
+            tr2_a = max(float(np.square(each) @ (1.0 - 2.0 * u2_0) + np.sum(U0_de * U0_de)), 1e-12)
+        else:
+            tr2_a = max(float(np.square(each).sum()), 1e-12)
         nf_eff = float(np.clip((tr1_a * tr1_a) / tr2_a, 1.0, float(nf)))
         s0, d0 = variance_prior((ss / tr1_a / e)[differ], nf_eff)
+
+        quad_few = lambda A_D: np.maximum(np.square(A_D) @ r_inv - np.square(A_D @ F_perp).sum(axis=1), 0.0)
+        quad_among = lambda A_D: np.square(A_D) @ each
+
         if self.q == 1:
-            # Apply correlation whitening in the standardized space so independent heteroscedastic donors (rho -> 1) map cleanly to E = V!
-            E = (inv_half_a @ np.linalg.solve(C_shrunk, (inv_half_a @ V.T))).T
-            E /= (E * V).sum(axis=1)[:, None]
-            self.whole = square(V, over_genes(even)) / square(V, float(even @ c) * few + float(even @ (b * m * m)) * among)
-            SV = V @ among
-            vSv = np.sum(V * SV, axis=1)
-            Sv2 = np.sum(SV * SV, axis=1)
+            E_D = whiten_cols(V_D.T).T
+            E_D /= (E_D * V_D).sum(axis=1)[:, None]
+            if D < 2 * len(V_D):
+                O_ev = ((Q * even.astype(f)) @ Q.T).astype(np.float64)
+                num_whole = np.sum((V_D @ O_ev) * V_D, axis=1)
+            else:
+                num_whole = np.zeros(len(V_D), dtype=np.float64)
+                for g0 in range(0, G, tile_g):
+                    g1 = min(g0 + tile_g, G)
+                    Vq = V_D @ Q[:, g0:g1].astype(np.float64)
+                    num_whole += np.square(Vq) @ even[g0:g1]
+            den_whole = float(even @ c) * quad_few(V_D) + float(even @ (b * m * m)) * quad_among(V_D)
+            self.whole = num_whole / np.maximum(den_whole, 1e-300)
+            SV_D = V_D * each[None, :]
+            if U0.shape[1]:
+                SV_D -= (SV_D @ U0) @ U0.T
+            vSv = np.sum(V_D * SV_D, axis=1)
+            Sv2 = np.sum(SV_D * SV_D, axis=1)
             tm1 = np.maximum(tr1_a - vSv, 1e-12)
             tm2 = np.maximum(tr2_a - 2.0 * Sv2 + vSv * vSv, 1e-12)
             free_s = np.clip((tm1 * tm1) / tm2, 1.0, float(nf - 1))
             nu_s = d0 + free_s
             self.free_s, self.nu_s = free_s.astype(np.float64), nu_s.astype(np.float64)
-            self.genes, self.sets, self.G, self.d0, self.b, self.free, self.nu = some, len(V), G, d0 * s0, b, float(free_s[0]), float(nu_s[0])
-            self.Q, self.ss, self.c, self.m, self.V, self.E = (a.astype(f) for a in (Q, ss, c, m, V, E))
+            self.genes, self.sets, self.G, self.d0, self.b, self.free, self.nu = some, len(V_D), G, d0 * s0, b, float(free_s[0]), float(nu_s[0])
+            self._Q, self.ss, self.c, self.m, self._V, self._E = Q, ss.astype(f), c.astype(f), m.astype(f), V_D.astype(f), E_D.astype(f)
             self.unit = f(length[0]) * self.m
-            varies = lambda a: np.column_stack([square(a, few), square(a, among)])
-            self.beyond, self.along, self.left = varies(E).astype(f), varies(V).astype(f), np.maximum(np.array([np.trace(few), tr1_a]) - varies(V), 1e-12).astype(f)
+            varies = lambda A_D: np.column_stack([quad_few(A_D), quad_among(A_D)])
+            var_v = varies(V_D)
+            self.beyond, self.along, self.left = varies(E_D).astype(f), var_v.astype(f), np.maximum(np.array([tr_few, tr1_a]) - var_v, 1e-12).astype(f)
             apart = np.stack([c, b * m * m])
             usual = [(a.astype(np.float64) / np.square(length)[:, None]).mean(axis=0) for a in (self.beyond, self.along)]
-            self.known = np.stack([m ** 2 / np.maximum(a @ apart * (self.d0 + nf * ss / (np.array([np.trace(few), nf]) @ apart)) / (d0 + nf), a[0] * c) for a in usual])
+            self.known = np.stack([m ** 2 / np.maximum(a @ apart * (self.d0 + nf * ss / (np.array([tr_few, nf]) @ apart)) / (d0 + nf), a[0] * c) for a in usual])
         else:
-            # Exact GL(q)-invariant multi-DOF (q >= 2) contrast subspace projection, correlation whitening, and simultaneous diagonalization!
-            S_n, q_d = len(V), self.q
-            O_even = over_genes(even)
-            Sig_even = float(even @ c) * few + float(even @ (b * m * m)) * among
-            # Solve C_tilde^{-1} V[s] = inv_half_a @ solve(C_shrunk, inv_half_a @ V[s]) for all sets at once
-            V_flat = V.transpose(1, 0, 2).reshape(nf, S_n * q_d)
-            U_flat = inv_half_a @ np.linalg.solve(C_shrunk, inv_half_a @ V_flat)
-            U_all = U_flat.reshape(nf, S_n, q_d).transpose(1, 0, 2)  # (S, nf, q)
-            E = np.empty_like(V)
+            S_n, q_d = len(V_D), self.q
+            V_flat = V_D.transpose(1, 0, 2).reshape(D, S_n * q_d)
+            U_flat = whiten_cols(V_flat)
+            U_all = U_flat.reshape(D, S_n, q_d).transpose(1, 0, 2)             # (S, D, q)
+            E_D = np.empty_like(V_D)
             for s_i in range(S_n):
-                M_s = V[s_i].T @ U_all[s_i]
+                M_s = V_D[s_i].T @ U_all[s_i]
                 M_s = 0.5 * (M_s + M_s.T)
                 ev_m, uv_m = np.linalg.eigh(M_s)
                 M_inv_half = (uv_m / np.sqrt(np.maximum(ev_m, 1e-12))) @ uv_m.T
-                E[s_i] = U_all[s_i] @ M_inv_half
-            tr_q = lambda A_s, Mat: np.einsum("siq,ij,sjq->s", A_s, Mat, A_s, optimize=True)
-            self.whole = tr_q(V, O_even) / np.maximum(tr_q(V, Sig_even), 1e-300)
-            # Exact q-DOF Welch-Satterthwaite residual df under heterogeneous donor variances `each`!
-            SV = np.einsum("siq,ij->sjq", V, among)
-            vSv = np.einsum("siq,siq->s", V, SV)
-            Sv2 = np.einsum("siq,siq->s", SV, SV)
-            VtAV_f2 = np.sum(np.square(np.einsum("sip,siq->spq", V, SV)), axis=(1, 2))
+                E_D[s_i] = U_all[s_i] @ M_inv_half
+            if D < 2 * S_n * q_d:
+                O_ev = ((Q * even.astype(f)) @ Q.T).astype(np.float64)
+                num_whole = np.einsum("siq,ij,sjq->s", V_D, O_ev, V_D)
+            else:
+                V_2d = V_D.transpose(0, 2, 1).reshape(S_n * q_d, D)
+                num_whole = np.zeros(S_n, dtype=np.float64)
+                for g0 in range(0, G, tile_g):
+                    g1 = min(g0 + tile_g, G)
+                    Vq = (V_2d @ Q[:, g0:g1].astype(np.float64)).reshape(S_n, q_d, g1 - g0)
+                    num_whole += np.square(Vq).sum(axis=1) @ even[g0:g1]
+            tr_few_v = np.maximum(np.einsum("siq,i,siq->s", V_D, r_inv, V_D) - np.square(np.einsum("siq,il->slq", V_D, F_perp)).sum(axis=(1, 2)), 0.0)
+            SV_D = V_D * each[None, :, None]
+            if U0.shape[1]:
+                SV_D -= np.einsum("ir,srq->siq", U0, np.einsum("ir,siq->srq", U0, SV_D))
+            vSv = np.einsum("siq,siq->s", V_D, SV_D)
+            Sv2 = np.einsum("siq,siq->s", SV_D, SV_D)
+            VtAV_f2 = np.sum(np.square(np.einsum("sip,siq->spq", V_D, SV_D)), axis=(1, 2))
+            den_whole = float(even @ c) * tr_few_v + float(even @ (b * m * m)) * vSv
+            self.whole = num_whole / np.maximum(den_whole, 1e-300)
             tm1 = np.maximum(tr1_a - vSv, 1e-12)
             tm2 = np.maximum(tr2_a - 2.0 * Sv2 + VtAV_f2, 1e-12)
             free_s = np.clip((tm1 * tm1) / tm2, 1.0, float(nf - q_d))
             nu_s = d0 + free_s
             self.free_s, self.nu_s = free_s.astype(np.float64), nu_s.astype(np.float64)
             self.genes, self.sets, self.G, self.d0, self.b, self.free, self.nu = some, S_n, G, d0 * s0, b, float(free_s[0]), float(nu_s[0])
-            # Simultaneous generalized diagonalization of (A_s, F_s) ONCE per set for both E (beyond) and V (along)!
+
             def _diag_pair(Bas):
-                W_out = np.empty((S_n, q_d, nf), dtype=f)
+                W_out = np.empty((S_n, q_d, D), dtype=f)
                 lam_out = np.empty((S_n, q_d), dtype=f)
                 tr_f_arr = np.empty(S_n, dtype=np.float64)
                 tr_a_arr = np.empty(S_n, dtype=np.float64)
                 for s_i in range(S_n):
-                    Bs = Bas[s_i]                                    # (nf, q)
-                    Fs = Bs.T @ few @ Bs
-                    As = Bs.T @ among @ Bs
+                    Bs = Bas[s_i]                                              # (D, q) in col(U0)^perp
+                    BtF = Bs.T @ F_perp
+                    Fs = (Bs.T * r_inv) @ Bs - BtF @ BtF.T
+                    As = (Bs.T * each) @ Bs
                     Fs = 0.5 * (Fs + Fs.T) + 1e-12 * np.eye(q_d)
                     As = 0.5 * (As + As.T)
-                    evals, evecs = gen_eigh(As, Fs)                  # evecs^T Fs evecs = I_q, evecs^T As evecs = diag(evals)
-                    W_out[s_i] = (Bs @ evecs).T.astype(f)            # (q, nf)
+                    evals, evecs = gen_eigh(As, Fs)
+                    W_out[s_i] = (Bs @ evecs).T.astype(f)                      # (q, D)
                     lam_out[s_i] = np.maximum(evals, 0.0).astype(f)
                     tr_f_arr[s_i] = float(np.trace(Fs)) / q_d
                     tr_a_arr[s_i] = float(np.trace(As)) / q_d
                 return W_out, lam_out, np.column_stack([tr_f_arr, tr_a_arr])
-            self.W_beyond, self.lam_beyond, var_bey = _diag_pair(E)
-            self.W_along, self.lam_along, var_alo = _diag_pair(V)
-            self.Q, self.ss, self.c, self.m, self.V, self.E = (a.astype(f) for a in (Q, ss, c, m, V, E))
+
+            self._W_beyond, self.lam_beyond, var_bey = _diag_pair(E_D)
+            self._W_along, self.lam_along, var_alo = _diag_pair(V_D)
+            self._Q, self.ss, self.c, self.m, self._V, self._E = Q, ss.astype(f), c.astype(f), m.astype(f), V_D.astype(f), E_D.astype(f)
             self.unit = f(length[0]) * self.m
-            tr_few_v = np.einsum("siq,ij,sjq->s", V, few, V, optimize=True)
-            self.left = np.maximum(np.column_stack([np.trace(few) - tr_few_v, tr1_a - vSv]), 1e-12).astype(f)
+            self.left = np.maximum(np.column_stack([tr_few - tr_few_v, tr1_a - vSv]), 1e-12).astype(f)
             apart = np.stack([c, b * m * m])
             usual = [(a / np.square(length)[:, None]).mean(axis=0) for a in (var_bey, var_alo)]
-            self.known = np.stack([m ** 2 / np.maximum(a @ apart * (self.d0 + nf * ss / (np.array([np.trace(few), nf]) @ apart)) / (d0 + nf), a[0] * c) for a in usual])
+            self.known = np.stack([m ** 2 / np.maximum(a @ apart * (self.d0 + nf * ss / (np.array([tr_few, nf]) @ apart)) / (d0 + nf), a[0] * c) for a in usual])
+
+    def _basis_B32(self) -> np.ndarray:
+        if self._B_cache is None:
+            self._B_cache = nuisance_basis(self._X_full, rtol=1e-10, full_matrices=True)[1].astype(np.float32)
+        return self._B_cache
+
+    @property
+    def V(self) -> np.ndarray:
+        B32 = self._basis_B32()
+        return self._V @ B32 if self.q == 1 else np.einsum("sdq,di->siq", self._V, B32)
+
+    @property
+    def E(self) -> np.ndarray:
+        B32 = self._basis_B32()
+        return self._E @ B32 if self.q == 1 else np.einsum("sdq,di->siq", self._E, B32)
+
+    @property
+    def Q(self) -> np.ndarray:
+        return self._basis_B32().T @ self._Q
+
+    @property
+    def W_beyond(self) -> np.ndarray:
+        return np.einsum("sqd,di->sqi", self._W_beyond, self._basis_B32())
+
+    @property
+    def W_along(self) -> np.ndarray:
+        return np.einsum("sqd,di->sqi", self._W_along, self._basis_B32())
 
     @staticmethod
-    def variances(K: np.ndarray, B: np.ndarray, chance: float, weak: float) -> np.ndarray:
-        """Variance of every donor in units of their mean, read without the labels. What the nuisance design leaves of a donor, squared and summed over all genes (from K, without what counting
-        adds), is a sum over the donors: the square of what is left of one along the other times the variance of the other (Rao 1970). These equations are solved for variances >= 0. Counting
-        noise makes donors look different, too (chance: the variance that it gives to such a sum): they are taken to differ as far as is beyond that (James and Stein), and not at all if
-        counting explains everything. Beforehand a variance is 1 +- 1, and so many genes know it to weak = 2 / genes: this decides where little is left of the donors."""
-        G = B @ B.T
-        M, own, left, D = np.square(G), np.diag(G), np.einsum("di,ij,dj->d", B, K, B), len(G)
-        even, some = M.sum(axis=1), own > 1e-9 * own.max()           # nothing is left of a donor who is alone in a batch: it stays at 1
-        level = left[some].sum() / even[some].sum()
+    def _variances_u0(left: np.ndarray, U0: np.ndarray, chance: float, weak: float) -> np.ndarray:
+        """Exact KKT-verified matrix-free solver for Rao (1970) non-negative donor variances using thin nuisance basis U0."""
+        D, r0 = U0.shape
+        u2 = np.square(U0).sum(axis=1)
+        own = np.maximum(1.0 - u2, 0.0)
+        even = own
+        some = own > 1e-9 * own.max()
+        if not some.any():
+            return np.ones(D)
+        level = float(left[some].sum() / even[some].sum())
         off = np.where(some, left - level * even, 0.0)
-        differ, by_chance = float(np.square(off[some] / own[some]).sum()), chance * (some.sum() - 1)
+        differ, by_chance = float(np.square(off[some] / own[some]).sum()), chance * (int(some.sum()) - 1)
         if level <= 0 or differ <= by_chance:
             return np.ones(D)
-        root = np.linalg.cholesky(M + weak * np.eye(D))
-        v = nnls(root.T, solve_triangular(root, even + weak + off * (1 - by_chance / differ) / level, lower=True))[0]
+        rhs = even + weak + off * (1.0 - by_chance / differ) / level
+        v = np.ones(D, dtype=np.float64)
+        U_s = U0[some]
+        n_s = len(U_s)
+        u2_s = u2[some]
+        d_s = 1.0 - 2.0 * u2_s + weak
+        rhs_s = rhs[some]
+        converged = False
+        if r0 <= 24 and float(d_s.min()) > 1e-6:
+            cols = [U_s[:, k] * U_s[:, k] for k in range(r0)]
+            rt2 = math.sqrt(2.0)
+            for k in range(r0):
+                for l_i in range(k + 1, r0):
+                    cols.append(rt2 * U_s[:, k] * U_s[:, l_i])
+            W_s = np.column_stack(cols) if cols else np.zeros((n_s, 0), dtype=np.float64)
+            r_sym = W_s.shape[1]
+            I_r = np.eye(r_sym, dtype=np.float64)
+            F = np.ones(n_s, dtype=bool)
+            v_s = np.zeros(n_s, dtype=np.float64)
+            kkt_tol = 1e-12 * max(float(np.abs(rhs_s).max()), 1.0)
+            for _ in range(15):
+                v_s.fill(0.0)
+                if F.any():
+                    inv_d = 1.0 / d_s[F]
+                    bF_d = rhs_s[F] * inv_d
+                    if r_sym > 0:
+                        WF = W_s[F]
+                        C_sm = I_r + (WF.T * inv_d) @ WF
+                        z_sm = np.linalg.solve(C_sm, WF.T @ bF_d)
+                        v_s[F] = bF_d - inv_d * (WF @ z_sm)
+                    else:
+                        v_s[F] = bF_d
+                grad = d_s * v_s + (W_s @ (W_s.T @ v_s) if r_sym > 0 else 0.0) - rhs_s
+                bad_F = F & (v_s < -kkt_tol)
+                bad_Z = (~F) & (grad < -kkt_tol)
+                if not (bad_F.any() or bad_Z.any()):
+                    v_s = np.maximum(v_s, 0.0)
+                    converged = True
+                    break
+                F[bad_F] = False
+                F[bad_Z] = True
+        if not converged:
+            A_s = np.square(np.eye(n_s) - U_s @ U_s.T) + weak * np.eye(n_s)
+            F = np.ones(n_s, dtype=bool)
+            v_s = np.zeros(n_s, dtype=np.float64)
+            kkt_tol = 1e-12 * max(float(np.abs(rhs_s).max()), 1.0)
+            for _ in range(15):
+                v_s.fill(0.0)
+                if F.any():
+                    L_f = np.linalg.cholesky(A_s[np.ix_(F, F)])
+                    v_s[F] = solve_triangular(L_f.T, solve_triangular(L_f, rhs_s[F], lower=True), lower=False)
+                grad = A_s @ v_s - rhs_s
+                bad_F = F & (v_s < -kkt_tol)
+                bad_Z = (~F) & (grad < -kkt_tol)
+                if not (bad_F.any() or bad_Z.any()):
+                    v_s = np.maximum(v_s, 0.0)
+                    converged = True
+                    break
+                F[bad_F] = False
+                F[bad_Z] = True
+            if not converged:
+                root = np.linalg.cholesky(A_s)
+                v_s = nnls(root.T, solve_triangular(root, rhs_s, lower=True))[0]
+        v[some] = v_s
         denom = float(v @ own)
         if denom <= 1e-12 * float(own.sum()):
             return np.ones(D)
@@ -388,10 +682,22 @@ class Table:
         v = np.maximum(v, v_floor)
         return v * (float(own.sum()) / float(v @ own))
 
+    @staticmethod
+    def variances(K: np.ndarray, B: np.ndarray, chance: float, weak: float) -> np.ndarray:
+        """Variance of every donor in units of their mean, read without the labels. Preserves direct (K, B) signature."""
+        D = len(B)
+        left = np.einsum("di,ij,dj->d", B, K, B)
+        # Reconstruct thin orthonormal complement U0 of B: B B^T = I_D - U0 U0^T
+        G_proj = B @ B.T
+        R_comp = np.eye(D) - G_proj
+        U_c, s_c, _ = np.linalg.svd(0.5 * (R_comp + R_comp.T), full_matrices=False)
+        U0 = U_c[:, s_c > 0.5]
+        return Table._variances_u0(left, U0, chance, weak)
+
     def read(self, j: slice, g: slice):
         """Effect of the contrast on genes g in sets j, in counts at the gene's mean, and what is known about it, 1 / its variance: beyond what donors differ in anyway, then as it is."""
-        f, Q = np.float32, self.Q[:, g]
-        apart, plain = np.stack([self.c[g], f(self.b) * self.m[g] ** 2]), self.V[j] @ Q
+        f, Q = np.float32, self._Q[:, g]
+        apart, plain = np.stack([self.c[g], f(self.b) * self.m[g] ** 2]), self._V[j] @ Q
         ratio = np.square(plain)
         np.maximum(np.subtract(self.ss[g], ratio, out=ratio), f(0), out=ratio)
         ratio /= self.left[j] @ apart
@@ -399,20 +705,19 @@ class Table:
         nu_j = self.nu_s[j, None].astype(f)
         ratio *= free_j / nu_j
         ratio += f(self.d0) / nu_j
-        for b, by in ((self.E[j] @ Q, self.beyond), (plain, self.along)):
+        for b, by in ((self._E[j] @ Q, self.beyond), (plain, self.along)):
             v = by[j] @ apart
             v *= ratio
             yield b, np.reciprocal(np.maximum(v, by[j, :1] * apart[0], out=v), out=v)
 
     def read_q(self, j: slice, g: slice):
         """Exact GL(q)-invariant q-DOF quadratic form Q_{s,g} ~ q * F_{q, nu_s} for both beyond (E) and along (V)."""
-        f, Q = np.float32, self.Q[:, g]
+        f, Q = np.float32, self._Q[:, g]
         c_g, bm2_g = self.c[g], f(self.b) * self.m[g] ** 2
         apart = np.stack([c_g, bm2_g])
-        # Residual sum of squares ss_g - ||V_s^T Q_g||^2
-        V_j = self.V[j]                                              # (S_j, nf, q)
+        V_j = self._V[j]                                                       # (S_j, D, q)
         S_j = len(V_j)
-        VtQ = V_j.transpose(0, 2, 1).reshape(S_j * self.q, -1) @ Q   # (S_j*q, G_g)
+        VtQ = V_j.transpose(0, 2, 1).reshape(S_j * self.q, -1) @ Q             # (S_j*q, G_g)
         plain_ss = np.square(VtQ).reshape(S_j, self.q, -1).sum(axis=1)
         ratio = np.maximum(self.ss[g] - plain_ss, f(0))
         ratio /= self.left[j] @ apart
@@ -420,12 +725,11 @@ class Table:
         nu_j = self.nu_s[j, None].astype(f)
         ratio *= free_j / nu_j
         ratio += f(self.d0) / nu_j
-        for W_mat, lam_mat in ((self.W_beyond[j], self.lam_beyond[j]), (self.W_along[j], self.lam_along[j])):
-            # W_mat: (S_j, q, nf); lam_mat: (S_j, q)
+        for W_mat, lam_mat in ((self._W_beyond[j], self.lam_beyond[j]), (self._W_along[j], self.lam_along[j])):
             Z = (W_mat.reshape(S_j * self.q, -1) @ Q).reshape(S_j, self.q, -1)
             v = ratio[:, None, :] * (c_g[None, None, :] + lam_mat[:, :, None] * bm2_g[None, None, :])
             np.maximum(v, c_g[None, None, :], out=v)
-            q_stat = (np.square(Z) / v).sum(axis=1)                  # (S_j, G_g), distributed as q * F_{q, nu_s}
+            q_stat = (np.square(Z) / v).sum(axis=1)
             yield q_stat
 
     def rescaled(self, t2: np.ndarray, known: np.ndarray) -> np.ndarray:
@@ -441,7 +745,6 @@ class Table:
             scale = np.interp(-share, -expected, logs)
             slope = np.interp(scale, logs, np.gradient(expected, logs))
         else:
-            # Exact q-DOF quantiles (using stdtrit for q=1 for 0-ULP bit-exact parity with v0.19.0!)
             if q_d == 1:
                 mid_s = np.square(stdtrit(self.nu_s, 0.75))
                 upp_s = np.square(stdtrit(self.nu_s, 0.95))
@@ -499,8 +802,7 @@ class Table:
         if self.q == 1:
             b, r = (a[0].astype(np.float64) for a in list(self.changes(slice(1)))[1])
             return math.sqrt(variance_trend(np.square(b), 1 / r, np.ones(self.G)))
-        # GL(q)-invariant RMS effect size per gene along V[0]
-        b0 = (self.V[0].T @ self.Q).astype(np.float64) / np.maximum(self.unit.astype(np.float64), 1e-12)[None, :]
+        b0 = (self._V[0].T @ self._Q).astype(np.float64) / np.maximum(self.unit.astype(np.float64), 1e-12)[None, :]
         rms2 = np.mean(np.square(b0), axis=0)
         return math.sqrt(variance_trend(rms2, 1.0 / np.maximum(self.known[1], 1e-12), np.ones(self.G)))
 
@@ -508,10 +810,9 @@ class Table:
         """Log fold-change (or GL(q)-invariant RMS magnitude for q>=2) of every gene in the study, and its log likelihood ratio for a change."""
         f, row, other = np.float32, np.cumsum(self.good) - 1, self.good.copy()
         if self.q == 1:
-            other[self.good] = np.abs(self.V @ self.V[0]) < 1 - 1e-4
+            other[self.good] = np.abs(self._V @ self._V[0]) < 1 - 1e-4
         else:
-            # Subspace overlap tr(P_s P_0) / q = ||V_s^T V_0||_F^2 / q < 1 - 1e-4
-            ov = np.sum(np.square(np.einsum("siq,ip->sqp", self.V, self.V[0])), axis=(1, 2)) / self.q
+            ov = np.sum(np.square(np.einsum("siq,ip->sqp", self._V, self._V[0])), axis=(1, 2)) / self.q
             other[self.good] = ov < 1 - 1e-4
         if not other.any():
             if self.q == 1:
@@ -519,7 +820,7 @@ class Table:
                 for b, _ in self.changes(slice(1)):
                     b0 = b[0]
                 return b0, None
-            b0 = np.sqrt(np.mean(np.square((self.V[0].T @ self.Q) / np.maximum(self.unit, f(1e-12))[None, :]), axis=0)).astype(f)
+            b0 = np.sqrt(np.mean(np.square((self._V[0].T @ self._Q) / np.maximum(self.unit, f(1e-12))[None, :]), axis=0)).astype(f)
             return b0, None
         n_sets = self.sets if every else 1
         strip = max(1, (2 ** 19) // max(self.G, 1))
@@ -540,7 +841,7 @@ class Table:
                     else:
                         np.logaddexp(s[s0:s1], lbf_k, out=s[s0:s1])
         else:
-            b0 = np.sqrt(np.mean(np.square((self.V[0].T @ self.Q) / np.maximum(self.unit, f(1e-12))[None, :]), axis=0)).astype(f)
+            b0 = np.sqrt(np.mean(np.square((self._V[0].T @ self._Q) / np.maximum(self.unit, f(1e-12))[None, :]), axis=0)).astype(f)
             for s0 in range(0, n_sets, strip):
                 s1 = min(s0 + strip, n_sets)
                 for k_idx, (known, t2) in enumerate(zip(known_f, self.read_q(slice(s0, s1), slice(None)))):
@@ -710,6 +1011,11 @@ class States:
         self.held = np.bincount(place_k * D + donor_k, self.depth[keep], M * D).reshape(M, D)        # molecules of every donor in every leaf (strictly equalized stay cells!)
         self.P, self.W = np.zeros((M, X.shape[1])), np.zeros((M, X.shape[1]))
         self.references, self.sets, self.genes = references, len(references.numbers), X.genes if isinstance(X, ThinnedView) else lots(X, threads)[1]
+        base_x = X.base if isinstance(X, ThinnedView) else X
+        is_int = np.issubdtype(base_x.dtype, np.integer)
+        # Exact IEEE-754 binary32 integer range (<= 2^24 = 16,777,216): halves Strahler stack RAM with 0-ULP integer loss!
+        self._c_dtype = np.float32 if (is_int and float(self.held.sum(axis=0).max(initial=0.0)) <= float(1 << 24)) else np.float64
+        self._fast_leaf = is_int and _stream.can_accumulate(X)
 
     def pieces(self, leaves):
         """The cells of these leaves, one leaf after the other, so many counts at a time; and whether they are the last of their leaf."""
@@ -732,14 +1038,29 @@ class States:
 
     def of_leaf(self, l: int, some) -> np.ndarray:
         """The counts of a leaf, donors x genes, from what was read of its cells. Its counts per gene, and the squared deviations of its cells from its profile, are written to P and W."""
-        C, cross, square, last = np.zeros((len(self.x), self.X.shape[1])), 0.0, 0.0, False
+        C, cross, square, last = np.zeros((len(self.x), self.X.shape[1]), dtype=self._c_dtype), 0.0, 0.0, False
         while not last:
             of_donors, c, s, last = next(some)
-            C[of_donors.row, of_donors.col] += of_donors.data
+            C[of_donors.row, of_donors.col] += of_donors.data.astype(self._c_dtype, copy=False)
             cross, square = cross + c, square + s
-        self.P[l] = total = C.sum(axis=0)
+        self.P[l] = total = C.sum(axis=0, dtype=np.float64)
         p = total / max(total.sum(), 1e-300)
         self.W[l] = np.maximum(square - 2 * p * cross + p * p * np.square(self.depth[self.cells[self.begin[l]:self.begin[l + 1]]]).sum(), 0.0)
+        return C
+
+    def _of_leaf_direct(self, l: int) -> np.ndarray:
+        """Zero-copy parallel nogil leaf accumulation via _trellis without temporary CSR/COO matrices."""
+        D, G = len(self.x), self.X.shape[1]
+        C = np.zeros((D, G), dtype=self._c_dtype)
+        total = np.zeros(G, dtype=np.float64)
+        cross = np.zeros(G, dtype=np.float64)
+        square = np.zeros(G, dtype=np.float64)
+        cells = self.cells[self.begin[l]:self.begin[l + 1]]
+        if len(cells):
+            _stream.accumulate_leaf(self.X, cells, self.donor[cells], self.depth[cells], C, total, cross, square)
+        self.P[l] = total
+        p = total / max(float(total.sum()), 1e-300)
+        self.W[l] = np.maximum(square - 2.0 * p * cross + p * p * float(np.square(self.depth[cells]).sum()), 0.0)
         return C
 
     def each(self, nodes: np.ndarray, work, most: int | None = None):
@@ -759,17 +1080,48 @@ class States:
                 a, b = self.merges[v - M].tolist()
                 open_ += [a, b] if need[a] >= need[b] else [b, a]
         order.reverse()                                              # both parts before the whole
-        most = max(1, min(self.threads, 2 ** 26 // max(len(self.x) * self.X.shape[1], 1)) if most is None else most)
-        with worker_pool(self.threads) as pool:
-            parts, waiting, some = [], deque(), bounded_map(pool, self.threads, self.read, self.pieces(self.first[v] for v in order if v < M))
-            for v in order:
-                C = self.of_leaf(self.first[v], some) if v < M else parts.pop() + parts.pop()
-                if inside[v]:
-                    parts.append(C)
-                if wanted[v]:
-                    if len(waiting) == most:
-                        yield waiting.popleft().result()
-                    waiting.append(pool.submit(work, v, C))
+        bytes_per_c = max(len(self.x) * self.X.shape[1] * np.dtype(self._c_dtype).itemsize, 1)
+        most_auto = max(1, min(self.threads, (2 ** 27) // max(len(self.x) * self.X.shape[1] * 8, 1)))
+        most = most_auto if most is None else most
+        blas_t = min(16, max(1, self.threads // most)) if len(self.x) >= 512 else 1
+        with worker_pool(self.threads, blas_threads=blas_t) as pool:
+            parts, waiting = [], deque()
+            if self._fast_leaf:
+                sync_leaf = bytes_per_c >= 32 * 1024 * 1024
+                if not sync_leaf:
+                    leaf_order = [self.first[v] for v in order if v < M]
+                    leaf_flight = max(1, min(self.threads, (2 ** 26) // bytes_per_c))
+                    leaf_iter = bounded_map(pool, leaf_flight, self._of_leaf_direct, leaf_order)
+                for v in order:
+                    if v < M:
+                        C = self._of_leaf_direct(self.first[v]) if sync_leaf else next(leaf_iter)
+                    else:
+                        c1, c2 = parts.pop(), parts.pop()
+                        C = np.add(c1, c2)
+                        del c1, c2
+                    if inside[v]:
+                        parts.append(C)
+                    if wanted[v]:
+                        if len(waiting) == most:
+                            yield waiting.popleft().result()
+                        waiting.append(pool.submit(work, v, C))
+                    del C
+            else:
+                some = bounded_map(pool, self.threads, self.read, self.pieces(self.first[v] for v in order if v < M))
+                for v in order:
+                    if v < M:
+                        C = self.of_leaf(self.first[v], some)
+                    else:
+                        c1, c2 = parts.pop(), parts.pop()
+                        C = np.add(c1, c2)
+                        del c1, c2
+                    if inside[v]:
+                        parts.append(C)
+                    if wanted[v]:
+                        if len(waiting) == most:
+                            yield waiting.popleft().result()
+                        waiting.append(pool.submit(work, v, C))
+                    del C
             while waiting:
                 yield waiting.popleft().result()
 
@@ -1016,7 +1368,7 @@ class StateTest:
             warnings.warn("The labels can be dealt out in fewer than 1 / alpha different ways, too few for a test by relabelling: the test of expression is calibrated by random orthogonal "
                           "rotations of what the design leaves of the donors, which takes donors to be alike and their differences to be normally distributed.", UserWarning, stacklevel=3)
 
-    def look(self, counts, leaf: np.ndarray, qm, number: int = 0, stays=slice(None)) -> Look:
+    def look(self, counts, leaf: np.ndarray, qm, number: int = 0, stays=slice(None), threads: int | None = None) -> Look:
         """leaf: of every cell of counts, the hierarchy of the leaves: that of qm."""
         M, merges, parent, stop = len(qm.leaf_masses), np.empty((0, 2), dtype=np.int64), np.empty(0, dtype=np.int64), None
         connected = None
@@ -1035,7 +1387,7 @@ class StateTest:
                             stop[t_i] = 0.0
                             connected[t_i] = False
                     members.append(ma + mb)
-        states = States(in_rows(counts), self.donor[np.asarray(qm.donor_codes)], np.asarray(leaf), merges, self.X0, self.x, self.references[number], _cpu_worker_budget(), stays=stays)
+        states = States(in_rows(counts), self.donor[np.asarray(qm.donor_codes)], np.asarray(leaf), merges, self.X0, self.x, self.references[number], _cpu_worker_budget() if threads is None else _cpu_worker_budget(threads), stays=stays)
         T, size = states.statistics()
         lbf = evidence(T, merges)
         if connected is not None:
@@ -1103,13 +1455,38 @@ class StateTest:
         )
         gene_sets = len(gene_refs.numbers)
 
+        q_mult = 2 if states.x.ndim == 1 else 4 * int(states.x.shape[1])
+        can_cache_tables = len(nodes) * len(states.x) * (G + q_mult * (1 + gene_sets)) * 4 <= 256 * 1024 * 1024
+        cached_by_node: dict[int, Table] = {}
+        cache_lock = threading.Lock()
+
         def results(which, every, most=None):
             """Of these communities: their genes, and the likelihood ratios of them."""
+            if every and can_cache_tables and cached_by_node:
+                keep_v = set(int(nodes[int(i)]) for i in np.asarray(which).tolist())
+                for dead_v in list(cached_by_node.keys()):
+                    if dead_v not in keep_v:
+                        cached_by_node.pop(dead_v, None)
+                with worker_pool(min(states.threads, max(most or 1, 1)), blas_threads=min(16, max(1, states.threads // max(most or 1, 1)))) as pool:
+                    def _from_cache(idx_i):
+                        v_node = int(nodes[int(idx_i)])
+                        t = cached_by_node.pop(v_node, None)
+                        if t is None or not t.sets:
+                            return int(idx_i), np.zeros(0, dtype=np.int64), None, None
+                        return int(idx_i), t.genes, *t.likelihood(True)
+                    for r in bounded_map(pool, max(most or 1, 1), _from_cache, np.asarray(which).tolist()):
+                        if r[3] is not None:
+                            yield r
+                return
             number = dict(zip(nodes[which].tolist(), np.asarray(which).tolist()))
 
             def judged(v, C):
                 t = states.table(v, C, gene_refs)
-                return number[v], t.genes, *(t.likelihood(every) if t.sets else (None, None))
+                idx_i = number[v]
+                if not every and can_cache_tables and t.sets:
+                    with cache_lock:
+                        cached_by_node[int(v)] = t
+                return idx_i, t.genes, *(t.likelihood(every) if t.sets else (None, None))
             yield from (r for r in states.each(nodes[which], judged, most) if r[3] is not None)
 
         for i, g, b, s in results(np.arange(len(nodes)), False):

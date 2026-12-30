@@ -422,8 +422,226 @@ class CompactCSR:
         )
 
     @classmethod
+    def _csc_h5_group(cls, X):
+        """Return underlying h5py.Group when X is a backed HDF5 CSC sparse dataset, else None."""
+        grp = getattr(X, "group", None)
+        if grp is not None and hasattr(grp, "attrs") and grp.attrs.get("encoding-type") == "csc_matrix":
+            if all(k in grp for k in ("data", "indices", "indptr")):
+                return grp
+        return None
+
+    @classmethod
+    def _ingest_csc_fast(cls, X, grp, chunk_rows: int = 16384) -> tuple[CompactCSR | None, bool, str]:
+        """O(nnz) 2-pass sequential column-chunk ingest for backed HDF5 CSC (and scipy csc_matrix) — bit-exact with CSR."""
+        N, G = int(X.shape[0]), int(X.shape[1])
+        if grp is not None:
+            col_ptr = np.asarray(grp["indptr"][:], dtype=np.int64)
+            h_idx, h_dat = grp["indices"], grp["data"]
+            base_dt = np.dtype(h_dat.dtype)
+        else:
+            col_ptr = np.asarray(X.indptr, dtype=np.int64)
+            h_idx, h_dat = X.indices, X.data
+            base_dt = np.dtype(h_dat.dtype)
+        target_dt = np.dtype(np.int32) if (np.issubdtype(base_dt, np.integer) and base_dt.itemsize < 4) else base_dt
+
+        # Build sequential column-chunk boundaries targeting ~4M nnz per contiguous HDF5 read
+        target_chunk_nnz = 4_000_000
+        col_chunks: list[tuple[int, int]] = []
+        j0 = 0
+        while j0 < G:
+            p0 = int(col_ptr[j0])
+            j1 = int(np.searchsorted(col_ptr, p0 + target_chunk_nnz, side="right")) - 1
+            j1 = max(j1, j0 + 1)
+            j1 = min(j1, G)
+            col_chunks.append((j0, j1))
+            j0 = j1
+
+        # Pass 1: validate integer non-negative counts, detect non-canonical chunks, count exact per-row nnz
+        row_nnz = np.zeros(N, dtype=np.int64)
+        lo, hi, max_val = np.inf, -np.inf, 0.0
+        chunk_noncanon: list[bool] = []
+        for j0, j1 in col_chunks:
+            p0, p1 = int(col_ptr[j0]), int(col_ptr[j1])
+            if p1 == p0:
+                chunk_noncanon.append(False)
+                continue
+            d_c = np.asarray(h_dat[p0:p1])
+            r_c = np.asarray(h_idx[p0:p1], dtype=np.int32)
+            if np.issubdtype(d_c.dtype, np.floating) and not (
+                np.isfinite(d_c).all() and (d_c >= 0).all() and np.array_equal(d_c, np.floor(d_c))
+            ):
+                return None, True, "expression matrix contains non-integer or negative values"
+            nz_mask = d_c != 0
+            if nz_mask.any():
+                d_nz = d_c[nz_mask]
+                c_lo, c_hi = float(np.min(d_nz)), float(np.max(d_nz))
+                lo = min(lo, c_lo)
+                hi = max(hi, c_hi)
+                max_val = max(max_val, c_hi)
+            if lo < 0.0:
+                return None, True, "expression matrix contains negative values"
+            # Check for duplicate row indices within any column of this chunk
+            c_lens = np.diff(col_ptr[j0 : j1 + 1])
+            has_dup = False
+            if len(r_c) > 1:
+                same_col = np.ones(len(r_c) - 1, dtype=bool)
+                ends = np.cumsum(c_lens[:-1]) - 1
+                ends = ends[(ends >= 0) & (ends < len(same_col))]
+                same_col[ends] = False
+                if np.any(same_col & (r_c[1:] <= r_c[:-1])):
+                    has_dup = True
+            chunk_noncanon.append(has_dup)
+            if has_dup:
+                sub = sp.csc_matrix((d_c.astype(target_dt, copy=True), r_c.copy(), (col_ptr[j0 : j1 + 1] - p0).copy()), shape=(N, j1 - j0))
+                sub.sum_duplicates()
+                sub.eliminate_zeros()
+                if sub.nnz > 0:
+                    c_lo, c_hi = float(np.min(sub.data)), float(np.max(sub.data))
+                    lo, hi, max_val = min(lo, c_lo), max(hi, c_hi), max(max_val, c_hi)
+                    row_nnz += np.bincount(sub.indices, minlength=N)
+            elif nz_mask.any():
+                row_nnz += np.bincount(r_c[nz_mask], minlength=N)
+
+        if lo == 1.0 and hi == 1.0:
+            return None, True, "expression matrix is strictly binary (0/1 only)"
+
+        indptr = np.empty(N + 1, dtype=np.int64)
+        indptr[0] = 0
+        np.cumsum(row_nnz, out=indptr[1:])
+        total_nnz = int(indptr[-1])
+        esc_ptr = np.empty(N + 1, dtype=np.int64)
+        esc_ptr[0] = 0
+        row_totals = np.zeros(N, dtype=np.float64)
+        row_pos = np.zeros(N, dtype=np.int32)
+        cell_h0 = np.zeros(N, dtype=np.uint64)
+        raw_gene_sum = np.zeros(G, dtype=np.uint64)
+        ones_g = np.ones(G, dtype=np.uint64)
+        q_arr = np.empty(total_nnz, dtype=np.uint8)
+        dc_b = _ChunkBuilder(_delta_dtype(G))
+        dx_b = _ChunkBuilder(target_dt)
+
+        # Band rows only when full (col+dat) buffer would exceed 1.5 GiB; for <=180M nnz, single pass!
+        max_band_nnz = 180_000_000
+        bands: list[tuple[int, int]] = []
+        b0 = 0
+        while b0 < N:
+            bp0 = int(indptr[b0])
+            b1 = int(np.searchsorted(indptr, bp0 + max_band_nnz, side="right")) - 1
+            b1 = max(b1, b0 + 1)
+            b1 = min(b1, N)
+            bands.append((b0, b1))
+            b0 = b1
+
+        esc_acc = 0
+        for b0, b1 in bands:
+            b_n = b1 - b0
+            b_off = int(indptr[b0])
+            b_ind = indptr[b0 : b1 + 1] - b_off
+            b_nnz = int(b_ind[-1])
+            b_col = np.empty(b_nnz, dtype=np.int32)
+            b_dat = np.empty(b_nnz, dtype=target_dt)
+            if b_nnz > 0:
+                cursor = b_ind[:-1].copy()
+                for (j0, j1), is_nc in zip(col_chunks, chunk_noncanon):
+                    p0, p1 = int(col_ptr[j0]), int(col_ptr[j1])
+                    if p1 == p0:
+                        continue
+                    d_c = np.asarray(h_dat[p0:p1])
+                    r_c = np.asarray(h_idx[p0:p1], dtype=np.int32)
+                    if is_nc:
+                        sub = sp.csc_matrix((d_c.astype(target_dt, copy=True), r_c.copy(), (col_ptr[j0 : j1 + 1] - p0).copy()), shape=(N, j1 - j0))
+                        sub.sum_duplicates()
+                        sub.eliminate_zeros()
+                        r_nz = sub.indices.astype(np.int32, copy=False)
+                        d_nz = sub.data.astype(target_dt, copy=False)
+                        c_nz = np.repeat(np.arange(j0, j1, dtype=np.int32), np.diff(sub.indptr))
+                    else:
+                        nz_m = d_c != 0
+                        if not nz_m.any():
+                            continue
+                        c_all = np.repeat(np.arange(j0, j1, dtype=np.int32), np.diff(col_ptr[j0 : j1 + 1]))
+                        r_nz = r_c[nz_m]
+                        d_nz = d_c[nz_m].astype(target_dt, copy=False)
+                        c_nz = c_all[nz_m]
+                    if len(bands) > 1:
+                        in_b = (r_nz >= b0) & (r_nz < b1)
+                        if not in_b.any():
+                            continue
+                        r_nz, d_nz, c_nz = r_nz[in_b] - b0, d_nz[in_b], c_nz[in_b]
+                    # Stable sort by row preserves strictly ascending column order within every row!
+                    ord_r = np.argsort(r_nz, kind="mergesort")
+                    r_s, c_s, d_s = r_nz[ord_r], c_nz[ord_r], d_nz[ord_r]
+                    # Vectorized destination positions: cursor[r_s] + within-row rank!
+                    u_r, first_idx, cnts = np.unique(r_s, return_index=True, return_counts=True)
+                    local_rank = np.arange(len(r_s), dtype=np.int64) - np.repeat(first_idx, cnts)
+                    dest = np.repeat(cursor[u_r], cnts) + local_rank
+                    b_col[dest] = c_s
+                    b_dat[dest] = d_s
+                    cursor[u_r] += cnts
+
+            # Pack band rows through exact same row-chunk path as CSR for 0-ULP bit-exact parity!
+            for r0 in range(b0, b1, chunk_rows):
+                r1 = min(r0 + chunk_rows, b1)
+                m = r1 - r0
+                rb0, rb1 = r0 - b0, r1 - b0
+                s0, s1 = int(b_ind[rb0]), int(b_ind[rb1])
+                c_ind = b_ind[rb0 : rb1 + 1] - s0
+                c_idx = b_col[s0:s1]
+                c_dat = b_dat[s0:s1]
+                c_nnz = s1 - s0
+                g_pos = b_off + s0
+                if c_nnz > 0:
+                    some = np.diff(c_ind) > 0
+                    if some.any():
+                        row_totals[r0:r1][some] = np.add.reduceat(c_dat, c_ind[:-1][some], dtype=np.float64)
+                        row_pos[r0:r1][some] = np.add.reduceat((c_dat > 0).astype(np.int32), c_ind[:-1][some], dtype=np.int32)
+                    q_c = q_arr[g_pos : g_pos + c_nnz]
+                    if _stream.can_pack(c_dat, G):
+                        dc_c, dx_c, offsets = _stream.pack(
+                            c_ind, c_idx, c_dat, q_c, cell_h0[r0:r1], raw_gene_sum, _delta_dtype(G)
+                        )
+                    else:
+                        u_dat = c_dat.astype(np.uint64)
+                        h0 = _mixed64(sp.csr_matrix((_mixed64(u_dat), c_idx, c_ind), shape=(m, G)) @ ones_g)
+                        cell_h0[r0:r1] = h0
+                        raw_gene_sum = (raw_gene_sum + (sp.csr_matrix((u_dat, c_idx, c_ind), shape=(m, G)).T @ h0)).astype(np.uint64, copy=False)
+                        q_tmp, dc_c, dx_c = pack_csr_arrays(c_idx, c_dat, c_ind, G)
+                        q_c[:] = q_tmp
+                        e_cnt = np.zeros(m, dtype=np.int64)
+                        if some.any():
+                            e_cnt[some] = np.add.reduceat((q_c == 0).astype(np.int64), c_ind[:-1][some])
+                        offsets = np.cumsum(e_cnt)
+                    dc_b.append(dc_c)
+                    dx_b.append(dx_c)
+                    esc_ptr[r0 + 1 : r1 + 1] = offsets + esc_acc
+                    esc_acc = int(esc_ptr[r1])
+                else:
+                    esc_ptr[r0 + 1 : r1 + 1] = esc_acc
+            del b_col, b_dat
+
+        dc_arr = dc_b.finish()
+        dx_arr = dx_b.finish()
+        final_dt = target_dt
+        if np.issubdtype(target_dt, np.integer) and target_dt.itemsize < 8 and max_val * max(N, 1) > float(np.iinfo(np.int32).max):
+            final_dt = np.dtype(np.int64)
+            dx_arr = dx_arr.astype(final_dt, copy=False)
+
+        return (
+            cls(
+                shape=(N, G), dtype=final_dt, indptr=indptr, esc_ptr=esc_ptr,
+                q=q_arr, dc=dc_arr, dx=dx_arr, row_totals=row_totals, row_pos=row_pos,
+                cell_h0=cell_h0, raw_gene_sum=raw_gene_sum, has_sorted_indices=True,
+            ),
+            False,
+            "",
+        )
+
+    @classmethod
     def ingest_backed(cls, X, chunk_rows: int = 16384) -> tuple[CompactCSR | None, bool, str]:
-        """Single-pass streaming validation + canonicalization + flat 1-byte packing (pre-allocates q from HDF5 nnz!)."""
+        """Single-pass streaming validation + canonicalization + flat 1-byte packing (with O(nnz) 2-pass CSC fast-path!)."""
+        csc_grp = cls._csc_h5_group(X)
+        if csc_grp is not None or sp.isspmatrix_csc(X):
+            return cls._ingest_csc_fast(X, csc_grp, chunk_rows=chunk_rows)
         N, G = int(X.shape[0]), int(X.shape[1])
         probe = sp.csr_matrix(X[0 : min(N, 64)])
         base_dt = np.dtype(probe.dtype)
