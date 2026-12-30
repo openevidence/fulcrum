@@ -11,9 +11,11 @@ from __future__ import annotations
 import base64
 from collections.abc import Sequence
 import json
+import math
 import os
 import struct
 import urllib.request
+import warnings
 import zlib
 from pathlib import Path
 from typing import Any, Iterator
@@ -84,7 +86,12 @@ def _decompress(data: bytes, codec: int, raw_size: int) -> bytes:
     if codec == CODEC_NONE:
         out = bytes(data)
     elif codec == CODEC_DEFLATE:
-        out = zlib.decompress(data, -15, raw_size or 1)
+        if raw_size < 0 or raw_size > 16 * 1024**3 or raw_size > 1032 * max(len(data), 1) + 65536:
+            raise PbxError(f"Invalid or hostile deflate raw_size {raw_size} for {len(data)} compressed bytes")
+        try:
+            out = zlib.decompress(data, -15, raw_size or 1)
+        except zlib.error as exc:
+            raise PbxError(f"Corrupt deflate stream: {exc}") from exc
     elif codec == CODEC_ZSTD:
         out = None
         try:
@@ -120,17 +127,37 @@ def _unshuffle(buf: np.ndarray, dtype: np.dtype) -> np.ndarray:
 
 
 def _decode_array(raw: bytes, spec: dict[str, Any]) -> Any:
-    at, size = int(spec["at"]), int(spec["bytes"])
+    try:
+        at, size = int(spec["at"]), int(spec["bytes"])
+        shape = tuple(int(d) for d in spec["shape"])
+    except Exception as exc:
+        raise PbxError(f"Malformed PBX array spec: {exc}") from exc
+    if at < 0 or size < 0 or at + size > len(raw):
+        raise PbxError(f"PBX array slice [{at}, {at + size}) out of bounds [0, {len(raw)})")
+    if any(d < 0 for d in shape):
+        raise PbxError(f"Negative dimension in PBX array shape {shape}")
+    n_elem = math.prod(shape) if shape else 1
     if spec["dtype"] == "utf8":
-        n = int(spec["shape"][0])
-        out = raw[at : at + size].decode("utf-8").split("\n") if n else []
+        if len(shape) != 1:
+            raise PbxError(f"Invalid utf8 array shape {shape}")
+        n = shape[0]
+        try:
+            out = raw[at : at + size].decode("utf-8").split("\n") if n else []
+        except UnicodeDecodeError as exc:
+            raise PbxError(f"Invalid UTF-8 in PBX array: {exc}") from exc
         if len(out) != n:
-            raise PbxError(f"{spec['name']}: decoded {len(out)} strings, expected {n}")
+            raise PbxError(f"{spec.get('name', 'utf8')}: decoded {len(out)} strings, expected {n}")
         return out
-    dt = np.dtype(DTYPES[spec["dtype"]])
+    dtype_key = spec.get("dtype")
+    if dtype_key not in DTYPES:
+        raise PbxError(f"Unsupported PBX dtype: {dtype_key!r}")
+    dt = np.dtype(DTYPES[dtype_key])
+    expected_bytes = n_elem * dt.itemsize
+    if size != expected_bytes:
+        raise PbxError(f"PBX array byte size {size} != expected {expected_bytes} for shape {shape} and dtype {dtype_key}")
     buf = np.frombuffer(raw, np.uint8, size, at)
     arr = _unshuffle(buf, dt) if spec.get("filter") == "shuffle" else buf.view(dt)
-    return arr.reshape(spec["shape"]).copy()
+    return arr.reshape(shape).copy()
 
 
 def _decode_shard(
@@ -225,16 +252,35 @@ class PbxReader:
             packed = self._fetch(dir_offset, dir_length)
             if (zlib.crc32(packed) & 0xFFFFFFFF) != dir_crc:
                 raise PbxError("PBX directory CRC-32 mismatch")
-            self.directory: dict[str, Any] = json.loads(_decompress(packed, CODEC_DEFLATE, dir_raw))
+            try:
+                self.directory: dict[str, Any] = json.loads(_decompress(packed, CODEC_DEFLATE, dir_raw))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise PbxError(f"Malformed PBX JSON directory: {exc}") from exc
+            if self.n_cells < 0 or self.n_genes < 0:
+                raise PbxError(f"Negative PBX dimensions: n_cells={self.n_cells}, n_genes={self.n_genes}")
             self.meta: dict[str, Any] = dict(self.directory.get("meta", {}))
-            if isinstance(self.meta.get("flow"), dict):
-                self.meta.pop("flow", None)
+            self.meta.pop("flow", None)
+            if isinstance(self.meta.get("tools"), dict):
+                self.meta["tools"] = {
+                    k: v for k, v in self.meta["tools"].items()
+                    if k != "rheon" and not str(k).startswith(_HELD_BACK_PREFIXES)
+                }
+            def _is_held_back(blk: dict[str, Any]) -> bool:
+                nm = str(blk.get("name", ""))
+                base = nm.removeprefix("cell/")
+                src = str(blk.get("source", ""))
+                return (
+                    nm in HELD_BACK_BLOCKS
+                    or base in _HELD_BACK_OBS_COLS
+                    or f"cell/{base}" in HELD_BACK_BLOCKS
+                    or nm.startswith(_HELD_BACK_PREFIXES)
+                    or base.startswith(_HELD_BACK_PREFIXES)
+                    or src.startswith(_HELD_BACK_PREFIXES)
+                )
             self.blocks: dict[str, dict[str, Any]] = {
                 b["name"]: b
                 for b in self.directory.get("blocks", [])
-                if b.get("name") not in HELD_BACK_BLOCKS
-                and not str(b.get("name", "")).removeprefix("cell/").startswith(_HELD_BACK_PREFIXES)
-                and not str(b.get("source", "")).startswith(_HELD_BACK_PREFIXES)
+                if isinstance(b, dict) and "name" in b and not _is_held_back(b)
             }
             self._lut = np.zeros(256, np.float32)
             c = self.directory.get("counts")
@@ -302,13 +348,20 @@ class PbxReader:
         starts = t["start"]
         width = int(t["index_width"])
         codec = int(t["codec"])
+        if len(starts) < 1 or int(starts[0]) != 0 or int(starts[-1]) != self.n_cells:
+            raise PbxError(f"Invalid PBX cell chunk starts: expected 0..{self.n_cells}")
         for i in range(len(starts) - 1):
             a, b = int(starts[i]), int(starts[i + 1])
+            if a < 0 or b < a or b > self.n_cells:
+                raise PbxError(f"Invalid PBX cell chunk range [{a}, {b}) for n_cells={self.n_cells}")
+            nnz_i = int(t["values"][i])
+            if nnz_i < 0:
+                raise PbxError(f"Negative nnz {nnz_i} in cell chunk {i}")
             packed = self._fetch(self.data_offset + int(t["offset"][i]), int(t["size"][i]))
             if (zlib.crc32(packed) & 0xFFFFFFFF) != int(t["crc"][i]):
                 raise PbxError(f"CRC-32 mismatch on cell chunk {i}")
             raw = _decompress(packed, codec, int(t["raw"][i]))
-            sizes, idx, vals = _decode_shard(raw, b - a, int(t["values"][i]), width, self._lut, max_index=self.n_genes)
+            sizes, idx, vals = _decode_shard(raw, b - a, nnz_i, width, self._lut, max_index=self.n_genes)
             indptr = np.empty(b - a + 1, dtype=np.int64)
             indptr[0] = 0
             np.cumsum(sizes, dtype=np.int64, out=indptr[1:])
@@ -327,7 +380,16 @@ class PbxReader:
             and (int(t_cells["codec"]) != CODEC_ZSTD or _has_zstd())
         )
         if can_use_cells:
-            total_nnz = int(sum(int(v) for v in t_cells["values"]))
+            c_width = int(t_cells["index_width"])
+            if c_width not in (2, 4):
+                raise PbxError(f"Invalid PBX cell index_width: {c_width}")
+            c_vals = [int(v) for v in t_cells["values"]]
+            c_raws = [int(v) for v in t_cells["raw"]]
+            if len(c_vals) != len(c_raws) or any(v < 0 or r < 0 or v * (c_width + 1) > r for v, r in zip(c_vals, c_raws)):
+                raise PbxError("Hostile or inconsistent PBX cell chunk nnz vs uncompressed byte size")
+            total_nnz = sum(c_vals)
+            if total_nnz > self.n_cells * self.n_genes or total_nnz * 8 > 32 * 1024**3:
+                raise PbxError(f"Invalid or excessive PBX total_nnz {total_nnz} for shape ({self.n_cells}, {self.n_genes})")
             indptr = np.empty(self.n_cells + 1, dtype=np.int64)
             indptr[0] = 0
             indices = np.empty(total_nnz, dtype=np.int32)
@@ -346,19 +408,34 @@ class PbxReader:
         starts = t_genes["start"]
         width = int(t_genes["index_width"])
         codec = int(t_genes["codec"])
-        total_nnz = int(sum(int(v) for v in t_genes["values"]))
+        if width not in (2, 4):
+            raise PbxError(f"Invalid PBX gene index_width: {width}")
+        g_vals = [int(v) for v in t_genes["values"]]
+        g_raws = [int(v) for v in t_genes["raw"]]
+        if len(g_vals) != len(g_raws) or any(v < 0 or r < 0 or v * (width + 1) > r for v, r in zip(g_vals, g_raws)):
+            raise PbxError("Hostile or inconsistent PBX gene shard nnz vs uncompressed byte size")
+        total_nnz = sum(g_vals)
+        if total_nnz > self.n_cells * self.n_genes or total_nnz * 8 > 32 * 1024**3:
+            raise PbxError(f"Invalid or excessive PBX total_nnz {total_nnz} for shape ({self.n_cells}, {self.n_genes})")
         g_indptr = np.empty(self.n_genes + 1, dtype=np.int64)
         g_indptr[0] = 0
         g_indices = np.empty(total_nnz, dtype=np.int32)
         g_data = np.empty(total_nnz, dtype=np.float32)
         pos = 0
+        if len(starts) < 1 or int(starts[0]) != 0 or int(starts[-1]) != self.n_genes:
+            raise PbxError(f"Invalid PBX gene shard starts: expected 0..{self.n_genes}")
         for i in range(len(starts) - 1):
             a, b = int(starts[i]), int(starts[i + 1])
+            if a < 0 or b < a or b > self.n_genes:
+                raise PbxError(f"Invalid PBX gene shard range [{a}, {b}) for n_genes={self.n_genes}")
+            nnz_i = int(t_genes["values"][i])
+            if nnz_i < 0:
+                raise PbxError(f"Negative nnz {nnz_i} in gene shard {i}")
             packed = self._fetch(self.data_offset + int(t_genes["offset"][i]), int(t_genes["size"][i]))
             if (zlib.crc32(packed) & 0xFFFFFFFF) != int(t_genes["crc"][i]):
                 raise PbxError(f"CRC-32 mismatch on gene shard {i}")
             raw = _decompress(packed, codec, int(t_genes["raw"][i]))
-            sizes, idx, vals = _decode_shard(raw, b - a, int(t_genes["values"][i]), width, self._lut, max_index=self.n_cells)
+            sizes, idx, vals = _decode_shard(raw, b - a, nnz_i, width, self._lut, max_index=self.n_cells)
             nnz = vals.size
             np.cumsum(sizes, dtype=np.int64, out=g_indptr[a + 1 : b + 1])
             g_indptr[a + 1 : b + 1] += pos
@@ -390,6 +467,10 @@ class PbxReader:
             obsm["X_latent"] = lat
         X = self.read_counts_csr(force_gene_fallback=force_gene_fallback) if load_counts else None
         gnames = self.gene_names()
+        if len(set(gnames)) != len(gnames):
+            seen_g: set[str] = set()
+            dups = sorted({g for g in gnames if g in seen_g or seen_g.add(g)})[:5]
+            raise PbxError(f"Duplicate gene/name entries in .pbx file: {dups}")
         gids = self.gene_ids()
         a = ad.AnnData(
             X=X,
@@ -397,7 +478,6 @@ class PbxReader:
             var=pd.DataFrame({"gene_name": gnames, "gene_id": gids}, index=pd.Index(gnames, name="gene_name")),
             obsm=obsm,
         )
-        a.var_names_make_unique()
         if "gene/svg" in self.blocks:
             svg = self._read_block("gene/svg")
             a.var["svg_qval"] = svg["qval"]
@@ -421,6 +501,11 @@ def _scrub_held_back(adata):
             del adata.obsm[k]
     if isinstance(adata.uns.get("pbx"), dict):
         adata.uns["pbx"].pop("flow", None)
+        if isinstance(adata.uns["pbx"].get("tools"), dict):
+            adata.uns["pbx"]["tools"] = {
+                k: v for k, v in adata.uns["pbx"]["tools"].items()
+                if k != "rheon" and not str(k).startswith(_HELD_BACK_PREFIXES)
+            }
     return adata
 
 
@@ -436,9 +521,11 @@ def _read_single_pbx(source: Any, *, load_counts: bool = True, force_gene_fallba
                     with opener(os.fspath(source)) as pf:
                         a = pf.to_anndata() if mod_name == "panbiota_pbx" else pf.to_anndata(load_counts=load_counts)
                         if "gene_name" in a.var.columns:
+                            g_ext = list(a.var["gene_name"].astype(str))
+                            if len(set(g_ext)) != len(g_ext):
+                                raise PbxError("Duplicate gene/name entries in .pbx file")
                             a.var["gene_id"] = a.var_names.astype(str)
                             a.var_names = a.var["gene_name"].astype(str)
-                            a.var_names_make_unique()
                         return _scrub_held_back(a)
             except ImportError:
                 pass
@@ -515,6 +602,7 @@ def read_pbx(
     load_counts: bool = True,
     join: str = "inner",
     force_gene_fallback: bool = False,
+    allow_separate_latents: bool = False,
 ):
     """Load one or more ``.pbx`` files/URLs as an ``AnnData`` (default) or plain dict.
 
@@ -574,6 +662,17 @@ def read_pbx(
             shared_obsm = set(parts[0].obsm.keys())
             for p in parts[1:]:
                 shared_obsm &= set(p.obsm.keys())
+            _latent_keys = {"X_latent", "X_pca"}
+            if not allow_separate_latents and any(k in p.obsm for p in parts for k in _latent_keys):
+                warnings.warn(
+                    "Multiple .pbx files carry per-file latent/PCA coordinates from separate studies; "
+                    "omitting X_latent/X_pca by default so downstream fulcrum.fit() computes a joint PCA "
+                    "on the concatenated counts. Pass allow_separate_latents=True only if the files already "
+                    "share a pre-aligned reference embedding.",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                shared_obsm -= _latent_keys
             for key in sorted(shared_obsm):
                 dims = {p.obsm[key].shape[1:] for p in parts}
                 if len(dims) == 1:

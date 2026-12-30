@@ -1,4 +1,4 @@
-"""Build the optional native sparse count reader when Cython and a C compiler are available; no NumPy ABI dependency."""
+"""Build the optional native loops (sparse counts, trees of abundance) when Cython and a C compiler are available; no NumPy ABI dependency."""
 from __future__ import annotations
 
 import os
@@ -28,7 +28,7 @@ class CountBuild(build_ext):
             if REQUIRE_EXT:
                 raise
             warnings.warn(
-                f"Optional native count reader could not be compiled ({exc}); falling back to pure-Python NumPy reader.",
+                f"Optional native loops could not be compiled ({exc}); falling back to pure-Python NumPy.",
                 RuntimeWarning,
                 stacklevel=2,
             )

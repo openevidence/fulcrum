@@ -78,3 +78,10 @@ def test_noncounts_in_a_later_sparse_chunk_are_not_encoded(bad):
     x = sp.csr_matrix([[1., 2.], [1., 1.], [bad, 0.]])
     value, invalid, _ = CompactCSR.ingest_backed(x, chunk_rows=2)
     assert invalid and value is None
+
+
+def test_can_pack_rejects_negative_floats():
+    """Defensive guard: _stream.can_pack rejects negative floats."""
+    from fulcrum import _stream
+    assert _stream.can_pack(np.array([-1.0, 2.0], dtype=np.float32), cols=10) is False
+    assert _stream.can_pack(np.array([0.0, 2.0], dtype=np.float32), cols=10) is (_stream.kernel is not None)

@@ -8,14 +8,14 @@ Fulcrum finds which cell populations change in abundance and which change their 
 
 ![Fulcrum overview: accuracy against existing methods, null calibration under unequal depth, optional cell-type labels, and million-cell memory scaling](figures/fulcrum_overview.png)
 
-*Overview figure. **A**, Mean AUPRC on 16 held-out cohorts (>1.5M cells, 160 planted studies) and false-alarm rate across 32 unchanged studies (measured on v0.19.0; label-free abundance calls are unchanged in the latest release). **B**, False-alarm rates across donor shuffles, 3× read-depth gaps, and simulated multi-group controls with 95% Wilson intervals; on the 80 held-out donor shuffles, Fulcrum called 8 abundance false alarms (propeller called 4). **C**, Fulcrum, propeller, and edgeR given the same cell-type labels across 46 held-out public cohorts (4M cells, 273 studies), alongside label-free Fulcrum. **D**, Peak memory and run time on CPU with zero temporary disk files; only the lupus atlas is real data (in-memory 45.1 GiB reference measured on v0.19.0, where backed mode used 12.6 GiB with identical gene calls).*
+*Overview figure. **A**, Mean AUPRC on 16 held-out cohorts (>1.5M cells, 160 planted studies) and false-alarm rate across 32 unchanged studies (reference blind benchmark measured on v0.19.0). **B**, False-alarm rates across donor shuffles, 3× read-depth gaps, and simulated multi-group controls with 95% Wilson intervals; on the 80 held-out donor shuffles, Fulcrum called 8 abundance false alarms (propeller called 4). **C**, Fulcrum, propeller, and edgeR given the same cell-type labels across 46 held-out public cohorts (4M cells, 273 studies), alongside label-free Fulcrum. **D**, Peak memory and run time on CPU with zero temporary disk files; only the lupus atlas is real data (in-memory 45.1 GiB reference measured on v0.19.0, where backed mode used 12.6 GiB with identical gene calls).*
 
 ## Why Fulcrum
 
 - **Finds fine-grained changes without clusters.** Cluster-based pseudobulk methods miss rare subpopulations, continuous trajectories, and shifts inside a broad cell type. Fulcrum partitions cells across a multi-scale forest of randomized trees and tests every population at the donor level.
 - **Resists compositional closure.** When one large cell type expands sharply, neighborhood tests often flag most unchanged cells as depleted. Fulcrum anchors its baseline with a two-walker spectral gauge so unchanged populations stay centered at zero, and warns whenever the reference baseline is ambiguous.
 - **Separates abundance, sequencing depth, and gene expression.** When you pass raw counts, Fulcrum equalizes sequencing depth and donor cell counts across conditions before testing both abundance and per-population gene expression, keeping false alarms near 5% across unequal-depth controls.
-- **Scales to millions of cells on ordinary hardware.** Backed HDF5 inputs, a compact sparse count representation, and an optional compiled count reader run a 1.26-million-cell, 30,000-gene lupus atlas in 12.9 GiB of RAM with zero temporary disk files.
+- **Scales to millions of cells on ordinary hardware.** Backed HDF5 inputs, a compact sparse count representation, a matrix-free donor-space solver, and optional compiled loops run a 1.26-million-cell, 30,000-gene lupus atlas in 17.1 GiB of RAM with zero temporary disk files.
 
 ## Installation
 
@@ -80,7 +80,7 @@ res = fl.fit_arrays(
 | Unequal-depth controls (100 3× thinned splits, Wilk & Kong) | **4%** abundance, **2%** expression alarms | Nominal 5% error rate (3-arm held-out depth: 0/16 both) |
 | Annotated cell types (46 public cohorts, 4M cells) | **0.649** AUPRC, **6%** false calls | propeller 0.614 AUPRC (32% false calls) |
 | Multi-group expression (simulated 3–4 arm controls) | **5%** null alarms, **100%** planted recall | Exact multi-group quadratic contrast |
-| Perez lupus atlas (1.26M cells, 274 donors, 30k genes) | **12.9 GiB** backed RAM, 0 temp files | 45.1 GiB in-memory (3.5× memory reduction) |
+| Perez lupus atlas (1.26M cells, 274 donors, 30k genes) | **17.1 GiB** backed RAM, 0 temp files | 45.1 GiB in-memory (2.6× memory reduction) |
 
 ## How It Works
 
@@ -96,7 +96,7 @@ Donor-level abundance shifts are scored across all 32 trees using multi-scale em
 
 - **Pass raw counts when sequencing depth differs.** Log-normalized or scaled inputs cannot be depth-equalized from embeddings alone; pass raw integer counts via `layer=` (or include `log_depth` in `design`).
 - **Use `labels=` / `label_key=` only with trusted annotations.** Supplying cell-type labels improves accuracy when the biological shift aligns with those boundaries. When labels are uncertain or noisy, use the default label-free setting (`label_key=None`).
-- **Multi-file `.pbx` inputs with separate embeddings.** When passing a list of `.pbx` files whose `latent` embeddings were computed separately per file, compute one shared embedding from counts rather than concatenating unaligned per-file embeddings.
+- **Multi-file `.pbx` inputs with separate embeddings.** When passing a list of `.pbx` files with per-file `latent` embeddings, Fulcrum omits them by default with a warning and computes one shared PCA from counts (pass `allow_separate_latents=True` only when files already share an aligned embedding).
 - **Very small cohorts and majority shifts.** Singleton-arm designs abstain cleanly when the design cannot support a valid test, and Fulcrum warns via `result.alt_reference_lfc_shift` whenever no single baseline holds a majority of reference weight.
 
 ## Citation & Links

@@ -393,7 +393,8 @@ class Tree:
         label: annotated types of the cells, if they are given. A cell belongs to leaves of its own type alone; the leaf after the likeliest one may be any."""
         turned, turned32 = self._turned()
         other = None if label is None else label[:, None] != self.label
-        own = lambda lp, rows: lp if other is None else np.where(other[rows], -np.inf, lp)
+        has_own = None if other is None else ~other.all(axis=1)
+        own = lambda lp, rows: lp if other is None else np.where(other[rows] & has_own[rows, None], -np.inf, lp)
         def full(A: np.ndarray) -> np.ndarray:
             buf = np.empty((len(A), A.shape[1] + 2), dtype=A.dtype)
             buf[:, :-2] = A
@@ -418,7 +419,6 @@ class Tree:
             lp = full(X) @ turned32
         if other is not None:
             everywhere = lp.copy() if need_after else None
-            has_own = ~other.all(axis=1)
             lp[other & has_own[:, None]] = -np.inf
         top = lp.argmax(axis=1)
         best = lp[each, top]

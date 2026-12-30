@@ -247,3 +247,29 @@ def test_v0200_fix1_to_fix5_depth_purity_projection_sha_and_scalar_guard():
 
     with pytest.raises(ValueError, match="1-D"):
         fulcrum.fit_arrays(Z, donor_arr, meta, design="~ grp", contrast="grp", test_intrinsic=False, labels="Type_A", seed=0)
+
+
+def test_unseen_label_tiebreaker_and_list_labels():
+    """Verify _memberships_block unseen-label tie-breaker and Python list labels in project_leaf_values_streaming."""
+    import fulcrum as fl
+    from fulcrum.quantize import project_leaf_values_streaming
+
+    rng = np.random.default_rng(77)
+    Z = np.vstack([rng.normal(0.0, 0.5, (120, 4)), rng.normal([5.0, 0, 0, 0], 0.5, (120, 4))]).astype(np.float32)
+    sids = np.array([f"S{i % 6}" for i in range(240)])
+    meta = pd.DataFrame({"cond": ["A", "A", "A", "B", "B", "B"]}, index=[f"S{i}" for i in range(6)])
+    lbls = np.array(["T"] * 120 + ["B"] * 120)
+    res = fl.fit_arrays(Z, sids, meta, design="~ cond", contrast="cond", labels=lbls, seed=0)
+
+    qZ = np.vstack([Z[:5], np.zeros((2, 4), dtype=np.float32)])
+    q_list = ["T", "T", "T", "B", "B", "UnseenType", "UnseenType"]
+    v = np.arange(len(res.manifold.tree), dtype=np.float64)
+    p_list = project_leaf_values_streaming(qZ, res.manifold, v, label=q_list)
+    p_arr = project_leaf_values_streaming(qZ, res.manifold, v, label=np.asarray(q_list))
+    assert np.all(np.isfinite(p_list))
+    np.testing.assert_allclose(p_list, p_arr, rtol=0.0, atol=0.0)
+
+    mid = 0.5 * (res.manifold.tree.centre[0] + res.manifold.tree.centre[-1])[None, :].astype(np.float32)
+    P, info = res.manifold.tree._memberships_block(mid, label=np.array(["UnseenType"]))
+    top = info[0] if P is not None else info[3]
+    assert 0 <= int(top[0]) < len(res.manifold.tree)

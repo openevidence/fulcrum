@@ -7,6 +7,7 @@ import pytest
 
 import fulcrum
 from fulcrum import abundance as ab
+from fulcrum.hierarchy import lone_share, stopping_prior
 
 
 def cohort(seed, change=1.0, lineage=0.8, own=0.1, arms=(8, 8), cells=300, kinds=20, K=10):
@@ -21,6 +22,22 @@ def cohort(seed, change=1.0, lineage=0.8, own=0.1, arms=(8, 8), cells=300, kinds
     kind = np.concatenate([rng.choice(kinds, cells, p=p / p.sum()) for p in size])
     names = [f"D{d:02d}" for d in range(D)]
     return (centre[kind] + rng.normal(size=(len(kind), K))).astype(np.float32), np.repeat(names, cells), pd.DataFrame({"group": np.where(case, "case", "control")}, index=names), kind
+
+
+def two_answers(seed, donors, kinds, cells, noise, common, changed, fold, K, apart, usual):
+    """Studies in which it is hard to tell what changed from what donors have in common: many populations change, or donors differ in all of them by one number each. Before there was one likelihood for
+    both, the step went from one answer to the other and back, for ever."""
+    rng = np.random.default_rng(seed)
+    centre = apart * np.linalg.qr(rng.normal(size=(K, K)))[0][:kinds]
+    case = np.arange(donors) >= donors // 2
+    size = rng.normal(0, usual, kinds) + rng.normal(0, noise, (donors, kinds))
+    if common:
+        size += common * rng.normal(size=(donors, 1)) * rng.normal(size=kinds)
+    size[np.ix_(case, np.arange(changed))] += np.log(fold)
+    kind = np.concatenate([rng.choice(kinds, cells, p=s / s.sum()) for s in np.exp(size)])
+    names = [f"D{d:02d}" for d in range(donors)]
+    places = centre[kind] + rng.normal(size=(len(kind), K)) * (rng.uniform(0.5, 2, (kinds, 1))[kind] if common else 1)
+    return places.astype(np.float32), np.repeat(names, cells), pd.DataFrame({"group": np.where(case, "case", "control")}, index=names), kind
 
 
 def fit(places, donor, table, **more):
@@ -42,6 +59,63 @@ def test_a_change_stands_out_against_what_donors_have_in_common():
     assert np.mean(found) > 0.8                                      # judged by its own scatter alone it is one of several populations that look changed (0.6)
 
 
+def where_the_likelihood_is_largest(trees, effect, told, gain, votes, k, df):
+    """Effects of the leaves of some trees (leaves x contrasts) are told' b, plus noise of variance k / (k + df), plus changes. b is normal beforehand with precision k + df, but for its last row, the zero;
+    every leaf counts as many times as it has votes, and b as many times as there are trees. A tree is cut into populations from the top down, a node being one population with probability stop; a population
+    changed with probability p, and then all its parts by the same logarithm, normal with variance one. Returns what b is where this is likeliest, uphill from none at all, and for every leaf the
+    probability that it is part of nothing that changed. The log likelihood is written out by itself, and has to be level there."""
+    noise, first = k / (k + df), np.concatenate([[0], np.cumsum([len(t) for t in trees])])
+    each = []
+    for t, tree in enumerate(trees):
+        under = np.eye(len(tree), dtype=bool)
+        for i, j in tree.merges:
+            under = np.vstack([under, under[i] | under[j]])          # nodes x leaves of this tree, the root last
+        each.append((under, stopping_prior(tree.merges)[1], float(lone_share(len(tree))[0]), slice(first[t], first[t + 1])))
+
+    def one_tree(b, t, tree):
+        """The logarithm of the likelihood over that without changes; how likely each node is a population that changed; and what is known of its change, times its parts."""
+        (under, stop, p, at), M = each[t], len(tree)
+        g, h, r = gain[at], votes[at], effect[at] - told[:, at].T @ b
+        known = under[:-1] @ (h * g * g) / noise
+        bf = np.exp(-0.5 * r.shape[1] * np.log1p(known) + 0.5 * np.square(under[:-1] @ ((h * g)[:, None] * r) / noise).sum(axis=1) / (1 + known))
+        F, W = 1 - p + p * bf, np.ones(2 * M - 1)
+        W[:M] = F[:M]
+        for v, (i, j) in enumerate(tree.merges, start=M):
+            W[v] = W[i] * W[j] if v == 2 * M - 2 else stop[v] * F[v] + (1 - stop[v]) * W[i] * W[j]
+        reach, changed = np.zeros(2 * M - 1), np.zeros(2 * M - 2)
+        reach[-1] = 1
+        for v in range(2 * M - 2, -1, -1):
+            alone = 0.0 if v == 2 * M - 2 else 1.0 if v < M else stop[v] * F[v] / W[v]
+            if v < 2 * M - 2:
+                changed[v] = reach[v] * alone * p * bf[v] / F[v]
+            if v >= M:
+                reach[tree.merges[v - M]] = reach[v] * (1 - alone)
+        return np.log(W[-1]), changed, known
+
+    def log_likelihood(b):
+        return sum(one_tree(b, t, tree)[0] for t, tree in enumerate(trees)) - 0.5 * (votes[:, None] * np.square(effect - told.T @ b)).sum() / noise - 0.5 * len(trees) * (k + df) * np.square(b[:-1]).sum()
+
+    b, moved, last = np.zeros((len(told), effect.shape[1])), np.inf, -np.inf
+    while moved > 1e-11:
+        assert (now := log_likelihood(b)) >= last - 1e-9 * abs(now)  # it never falls
+        last = now
+        A, y = np.diag(np.concatenate([np.full(len(told) - 1, len(trees) * k), np.array([0.0])])) + (told * votes) @ told.T, (told * votes) @ effect
+        for t, tree in enumerate(trees):
+            under, _, _, at = each[t]
+            _, changed, known = one_tree(b, t, tree)
+            for v in range(len(changed)):                            # of a population that changed only what its parts say against each other counts
+                part = under[v] * votes[at] * gain[at]
+                A -= changed[v] * np.outer(told[:, at] @ part, told[:, at] @ part) / (noise * (1 + known[v]))
+                y -= changed[v] * np.outer(told[:, at] @ part, part @ effect[at]) / (noise * (1 + known[v]))
+        new = np.linalg.solve(A, y)
+        b, moved = new, np.abs(told.T @ (new - b)).max()
+    rng = np.random.default_rng(0)
+    for way in rng.normal(size=(3, *b.shape)):
+        way /= np.abs(told.T @ way).max()
+        assert abs(log_likelihood(b + 1e-4 * way) - log_likelihood(b - 1e-4 * way)) / 2e-4 < 1e-3 * votes.sum()
+    return b, np.concatenate([1 - one_tree(b, t, tree)[1] @ each[t][0][:-1] for t, tree in enumerate(trees)])
+
+
 def held(places, donor, table, design="~ group", contrast="group[T.control]"):
     """The test of abundance as it is before any draw has been judged, and the leaf of every cell in every tree."""
     out, test = [], ab.Abundance.test
@@ -61,15 +135,58 @@ def held(places, donor, table, design="~ group", contrast="group[T.control]"):
     return out
 
 
-@pytest.mark.parametrize("name", ["6v6", "4v12", "three"])
+def by_logarithms(on, evidence):
+    """Over all ways to cut the trees, how likely every node is a population that did not change, and one that did: one node after the other, everything in logarithms."""
+    node, i, j = (np.concatenate(x) for x in zip(*on.up))            # by height
+    with np.errstate(divide="ignore"):
+        same, changed, stop, on_ = (x[:, None] for x in (np.log1p(-on.lone[:, 0]), np.log(on.lone[:, 0]), np.log(on.stop), np.log1p(-on.stop)))
+    one = np.logaddexp(same, changed + evidence)
+    all_, come = np.vstack([one, np.zeros((on.T, evidence.shape[1]))]), np.zeros((on.V + on.T, evidence.shape[1]))
+    for v, a, b in zip(node, i, j):
+        if v < on.V:
+            all_[v] = np.logaddexp(stop[v] + one[v], on_[v] + all_[a] + all_[b])
+    alone = stop + one - all_[:on.V]
+    alone[on.leaves] = 0
+    for v, a, b in zip(node[::-1], i[::-1], j[::-1]):
+        with np.errstate(divide="ignore"):
+            come[a] = come[b] = come[v] + (np.log(-np.expm1(np.minimum(alone[v], 0))) if v < on.V else 0)
+    return np.exp(come[:on.V] + alone + same - one), np.exp(come[:on.V] + alone + changed + evidence - one)
+
+
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_trees_are_reckoned_alike_compiled_or_not_and_for_evidence_of_any_size(monkeypatch, dtype):
+    """How likely every node is a population that did not change, and one that did, by powers of two and what is left, against logarithms."""
+    places, donor, table, _ = cohort(3, cells=200, kinds=12)
+    on, rng = held(places, donor, table)[0].tellers, np.random.default_rng(0)
+    evidence = 0.45 * np.square(rng.normal(size=(on.V, 70))) - 1
+    evidence[rng.integers(0, on.V, 20), np.arange(20)] = 60          # one population that changed beyond doubt
+    evidence[:, 20:24] *= [30, 300, 3000, 30000]
+    evidence = evidence.astype(dtype)
+    told, found = by_logarithms(on, evidence.astype(np.float64)), []
+    for kernel in {ab.kernel, None}:
+        monkeypatch.setattr(ab, "kernel", kernel)
+        found.append(on.chances(evidence.T.copy().T))                # by columns, as the climb hands them over
+        for some, others in zip(found[-1], told):
+            assert some.dtype == dtype
+            np.testing.assert_allclose(some, others, rtol=1e-6 if dtype == np.float32 else 1e-9, atol=1e-13)
+        assert (on.over(found[-1][0])[:, :20] > 0).all()             # however sure a change is
+    for some, others in zip(found[0], found[-1]):
+        np.testing.assert_array_equal(some, others)
+
+
+@pytest.mark.parametrize("name", ["6v6", "4v12", "three", "half changes", "one number each", "one number each, small changes"])
 def test_the_regression_on_donors_is_what_it_is_said_to_be(monkeypatch, name):
     """Written out for one draw at a time, donor by donor and node by node: the effects of the leaves of some trees over their errors are regressed on what is left of the donors, those of a draw only
-    on what lies at right angles to the direction along which it was made; and on an error of zero, without penalty. For every node this is done anew: the cells of each leaf that are in it share a
-    shift of their own."""
+    on what lies at right angles to the direction along which it was made; and on an error of zero, without penalty. A tree counts as many populations as its heat trace says, all its leaves alike, a leaf
+    times the probability that it is part of none that changed: see where_the_likelihood_is_largest. For every node this is done anew: the cells of each leaf that are in it share a shift of their own."""
     monkeypatch.setattr(ab, "SMALL", 0.0)                            # all directions
-    monkeypatch.setattr(ab, "STILL", 1e-10)
-    monkeypatch.setattr(ab, "MOST", 3000)
-    places, donor, table, _ = cohort(3, arms={"4v12": (4, 12)}.get(name, (6, 6)), cells=200, kinds=12)
+    if name == "half changes":
+        places, donor, table, _ = two_answers([56, 5], 12, 6, 150, 0.3, 0.0, 3, 8.0, 8, 8, 0.5)
+    elif name.startswith("one number each"):
+        seed, fold = (22, 2.5) if "small" in name else (41, 5.0)
+        places, donor, table, _ = two_answers([seed, 6], 24, 8, 200, 0.15, 1.0, 2, fold, 10, 7, 0.7)
+    else:
+        places, donor, table, _ = cohort(3, arms={"4v12": (4, 12)}.get(name, (6, 6)), cells=200, kinds=12)
     contrast = "group[T.control]"
     if name == "three":
         table["group"], contrast = [f"g{d % 3}" for d in range(12)], "group"
@@ -84,31 +201,18 @@ def test_the_regression_on_donors_is_what_it_is_said_to_be(monkeypatch, name):
             cells = np.column_stack([cells, cells[:, a] + cells[:, b]])
         in_node.append(cells)
     in_node = np.concatenate(in_node, axis=1)
-    tell = np.concatenate([np.arange(t.start[j], t.start[j] + len(t.trees[j])) for j in (0, 4, 9, 13, 18, 22, 27, 31)])              # leaves of eight of the thirty-two trees
-    held_by = (in_node.T @ in_node[:, tell]) / in_node[:, tell].sum(axis=0)                           # nodes x leaves that tell: of the cells of the leaf, how many are in the node
+    eight = [t.trees[j] for j in (0, 4, 9, 13, 18, 22, 27, 31)]      # of thirty-two
+    tell = np.concatenate([np.arange(t.start[j], t.start[j] + len(t.trees[j])) for j in (0, 4, 9, 13, 18, 22, 27, 31)])              # their leaves
+    votes = np.concatenate([np.full(len(tree), np.exp(-tree.heat[2] * tree.heat[0]).sum() / len(tree)) for tree in eight])
+    held_by = (in_node.T @ in_node[:, tell]) / np.maximum(in_node[:, tell].sum(axis=0), 1)           # nodes x leaves that tell: of the cells of the leaf, how many are in the node
 
-    def written_out(b, v, zero, s, across, df, study, nodes):
+    def written_out(b, v, zero, s, across, df, nodes):
         size = np.sqrt(t.spread / v[:, s])
         error, kept = np.sqrt(v[:, s] / t.known), (R - across @ (across.T @ R)) * size
         effect = (b[:, :, s] - zero[:, s]) / error[:, None]
         told = np.vstack([kept, 1 / error])                          # the last row: zero is off by so much
         penalty = np.diag(np.concatenate([np.full(t.D, k), np.array([0.0])]))
-        before, common, share = np.inf, 0, 1                         # from the effects as they are
-        while np.max(np.abs(common - before)) > 1e-10:
-            nothing = 1 / (1 + t.one ** (t.q / 2) * np.exp(np.minimum(0.5 * np.square(effect - common).sum(axis=1) / share * (1 - t.one), 50)))         # the probability that nothing changed
-            weight = nothing.copy()
-            for v_ in tell:                                          # of a leaf the smallest weight of all nodes that hold it
-                up = t.parent[v_]
-                while up < t.V:
-                    weight[v_], up = min(weight[v_], nothing[up]), t.parent[up]
-            w, L = weight[tell] / 8, told[:, tell]
-            A = np.linalg.inv(penalty + (L * w) @ L.T)
-            before, common = common, told.T @ (A @ ((L * w) @ effect[tell]))
-            if study:
-                share = np.maximum(np.minimum((k + k * np.einsum("dv,de,ev->v", told, A, told)) / (k + df), 1), 0.05)
-            else:
-                share = np.ones(t.V)
-                share[t.tell] = t.share[:, 0]
+        w = votes * where_the_likelihood_is_largest(eight, effect[tell], told[:, tell], 1 / error[tell], votes, k, df)[1] / 8
         out = []
         for n in nodes:
             own = held_by[n]
@@ -137,7 +241,7 @@ def test_the_regression_on_donors_is_what_it_is_said_to_be(monkeypatch, name):
                 fitted = along @ np.linalg.lstsq(along, raw, rcond=None)[0]
                 assert np.square(raw - fitted).sum() < 0.1 * np.square(raw).sum()                    # nearly all of the effects of a draw lies along it
             nodes = rng.choice(t.V, 100, replace=False)
-            want = written_out(b, v, zero, s, across, max(t.df - across.shape[1], 0), d is None, nodes)
+            want = written_out(b, v, zero, s, across, max(t.df - across.shape[1], 0), nodes)
             np.testing.assert_allclose(got[0][nodes, :, s], want[0], atol=1e-6)
             np.testing.assert_allclose(got[1][nodes, s], want[1], rtol=1e-6)
 
@@ -270,24 +374,13 @@ def test_many_donors_do_not_explain_a_change():
 
 
 def test_what_is_left_out_to_save_time_changes_nothing(monkeypatch):
-    """Directions in which donors hardly differ; and rounds in which what donors have in common moves by less than a twentieth of an error."""
+    """Directions in which donors hardly differ."""
     places, donor, table, _ = cohort(1, arms=(15, 15), cells=100, kinds=12)
     some = fit(places, donor, table)
     monkeypatch.setattr(ab, "SMALL", 0.0)
-    monkeypatch.setattr(ab, "STILL", 1e-4)
-    monkeypatch.setattr(ab, "MOST", 1000)
     whole = fit(places, donor, table)
     np.testing.assert_allclose(some.da_fdr, whole.da_fdr, atol=0.02)
     np.testing.assert_allclose(some.da_lfc, whole.da_lfc, atol=0.01)
-
-
-def test_sums_over_pairs_are_the_same_whether_pairs_are_kept_or_not():
-    rng = np.random.default_rng(0)
-    X, w = rng.normal(size=(7, 40)), rng.random((3, 40))
-    want = np.einsum("sl,il,jl->sij", w, X, X)
-    np.testing.assert_allclose(ab.moments(w, X, ab.pairs(X)), want)
-    np.testing.assert_allclose(ab.moments(w, X, None), want)
-    np.testing.assert_allclose(ab.forms(want, X), np.einsum("il,sij,jl->sl", X, want, X))
 
 
 def test_one_odd_population_does_not_tell_how_much_a_side_scatters():
@@ -321,3 +414,118 @@ def test_the_two_likeliest_leaves_of_a_cell():
     np.testing.assert_array_equal(np.column_stack([first, after]), np.argsort(-log, axis=1)[:, :2])
     true = np.exp(log - log.max(axis=1, keepdims=True))
     np.testing.assert_allclose(p, (true / true.sum(axis=1, keepdims=True))[cell, leaf], atol=2e-3)
+
+
+
+def test_chances_extreme_evidence_1e12_no_warnings_and_parity():
+    """Extreme evidence (1e9, 1e12, 1e15) runs under -W error::RuntimeWarning with exact compiled==pure-Python parity."""
+    import warnings
+    from fulcrum import abundance as fab
+
+    # Build a small 4-leaf Forest directly
+    rng = np.random.default_rng(11)
+    Z = np.vstack([rng.normal([i * 6.0, 0.0, 0.0, 0.0], 0.5, (40, 4)) for i in range(4)]).astype(np.float32)
+    donors = np.repeat([f"D{d}" for d in range(8)], 20)
+    import pandas as pd
+    meta = pd.DataFrame({"g": ["A"] * 4 + ["B"] * 4}, index=[f"D{d}" for d in range(8)])
+    import fulcrum as fl
+    res = fl.fit_arrays(Z, donors, meta, design="~ g", contrast="g", seed=0)
+    assert np.isfinite(res.da_fdr).all()
+
+    # Construct minimal Forest via Abundance._groups tellers
+    from fulcrum.trees import Tree
+    from fulcrum.forest import Forest as SpatialForest
+    # Use small valid Forest directly
+    f = fab.Forest()
+    f.V, f.T = 6, 1
+    f.parts = np.array([[0, 0, 0, 0, 0, 2, 4], [0, 0, 0, 0, 1, 3, 5]], dtype=np.int64)
+    f.parent = np.array([4, 4, 5, 5, 6, 6], dtype=np.int64)
+    f.alone = np.array([1.0, 1.0, 1.0, 1.0, 0.5, 0.5, 0.0])
+    f.go = 1.0 - f.alone
+    f.odds = np.full(6, 0.25)
+    f.levels = [slice(0, 4), slice(4, 6), slice(6, 7)]
+
+    lbf = np.array([
+        [0.0, 1e6, 1e9, 1e12, 1e15, -1e6],
+        [1.0, 1e6, 1e9, 1e12, 1e15, -1e12],
+        [0.5, 0.0, 1e9, 1e12, 1e15, 0.0],
+        [0.2, 10.0, 1e9, 1e12, 1e15, -10.0],
+        [2.0, 1e6, 1e9, 1e12, 1e15, 0.0],
+        [3.0, 1e6, 1e9, 1e12, 1e15, 0.0],
+    ], dtype=np.float64)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        s_c, m_c = f.chances(lbf)
+        orig_k = fab.kernel
+        try:
+            fab.kernel = None
+            s_p, m_p = f.chances(lbf)
+        finally:
+            fab.kernel = orig_k
+    assert np.isfinite(s_c).all() and np.isfinite(m_c).all()
+    assert np.allclose(s_c, s_p, atol=1e-12, rtol=1e-12)
+    assert np.allclose(m_c, m_p, atol=1e-12, rtol=1e-12)
+
+
+def test_trellis_chances_rejects_malformed_room_and_oob_indices():
+    """Compiled _trellis.chances validates buffer dimensions and node indices cleanly before entering nogil."""
+    from fulcrum import _stream
+    if _stream.kernel is None:
+        pytest.skip("compiled _trellis extension not loaded")
+    V, R, S = 4, 5, 2
+    grew = np.ones((V, S), dtype=np.float64)
+    power = np.zeros((V, S), dtype=np.float64)
+    alone = np.ones(V, dtype=np.float64)
+    go = np.zeros(V, dtype=np.float64)
+    left = np.zeros(V, dtype=np.int64)
+    right = np.zeros(V, dtype=np.int64)
+    up = np.full(V, 4, dtype=np.int64)
+    stays = np.empty((V, S), dtype=np.float64)
+    moves = np.empty((V, S), dtype=np.float64)
+
+    with pytest.raises(ValueError, match="Invalid buffer dimensions"):
+        _stream.kernel.chances(grew, power, alone, go, left, right, up, np.empty((R, 2)), stays, moves)
+    bad_up = up.copy(); bad_up[0] = 99
+    with pytest.raises(IndexError, match="out of bounds"):
+        _stream.kernel.chances(grew, power, alone, go, left, right, bad_up, np.empty((R, 8)), stays, moves)
+    bad_left = left.copy(); bad_left[0] = -1
+    with pytest.raises(IndexError, match="out of bounds"):
+        _stream.kernel.chances(grew, power, alone, go, bad_left, right, up, np.empty((R, 8)), stays, moves)
+
+
+def test_unchanged_among_f32_large_gain_converges_without_stall_and_tiny_gain_finite():
+    """Float64 M-step eliminates float32 ULP-oscillation stalls at large |beta|*gain and keeps M[-1,-1] finite when all leaves move."""
+    import time
+    from fulcrum import abundance as fab
+
+    f = fab.Forest()
+    f.V, f.T = 6, 1
+    f.leaves = np.array([0, 1, 2, 3], dtype=np.int64)
+    f.tips = np.array([0, 1, 2, 3], dtype=np.int64)
+    f.parts = np.array([[0, 0, 0, 0, 0, 2, 4], [0, 0, 0, 0, 1, 3, 5]], dtype=np.int64)
+    f.parent = np.array([4, 4, 5, 5, 6, 6], dtype=np.int64)
+    f.up = [(np.array([4, 5, 6], dtype=np.int64), np.array([0, 2, 4], dtype=np.int64), np.array([1, 3, 5], dtype=np.int64))]
+    f.alone = np.array([1.0, 1.0, 1.0, 1.0, 0.5, 0.5, 0.0])
+    f.go = 1.0 - f.alone
+    f.odds = np.full(6, 0.25)
+    f.levels = [slice(0, 4), slice(4, 6), slice(6, 7)]
+
+    ab = object.__new__(fab.Abundance)
+    ab.q = 1
+    ab.votes = np.ones(4, dtype=np.float64)
+
+    # Large |beta| * gain in float32 (formerly stalled for 10^5 turns!)
+    t = np.array([[[20.0, 19.5, -19.8, -20.1]]], dtype=np.float32)
+    X = np.array([[[1.0, 1.0, -1.0, -1.0], [500.0, 500.0, 500.0, 500.0]]], dtype=np.float32)
+    gain = np.array([[500.0, 500.0, 500.0, 500.0]], dtype=np.float32)
+    ridge = np.diag([1.0, 0.0])
+    t0 = time.perf_counter()
+    out = ab.unchanged_among(f, t, X, gain, np.float32(0.25), ridge)
+    dt = time.perf_counter() - t0
+    assert dt < 2.0, f"f32 EM stalled: took {dt:.2f}s"
+    assert np.isfinite(out).all() and (out > 0).all()
+
+    # Per-draw noise array (pre-wired for donor_space35) matches scalar noise bit-for-bit!
+    out_arr = ab.unchanged_among(f, t, X, gain, np.array([0.25], dtype=np.float32), ridge)
+    assert np.array_equal(out, out_arr)

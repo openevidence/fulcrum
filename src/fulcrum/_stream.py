@@ -36,7 +36,7 @@ def can_pack(data, cols):
     # In particular never cast a float outside the uint64 hash domain in C.
     if kernel is None or data.dtype not in _COUNTS or not _buffer(data) or cols >= 2**31:
         return False
-    return data.dtype.kind != "f" or data.size == 0 or (bool(np.isfinite(data).all()) and float(data.max()) < 2.**64)
+    return data.dtype.kind != "f" or data.size == 0 or (bool(np.isfinite(data).all()) and float(data.min()) >= 0.0 and float(data.max()) < 2.**64)
 
 
 def pack(ptr, col, data, code, cells, genes, delta_type):

@@ -124,11 +124,13 @@ def _compute_input_sha256(
         else:
             idx = np.linspace(0, len(Z_arr) - 1, min(len(Z_arr), 16384), dtype=np.int64)
             h.update(np.ascontiguousarray(Z_arr[idx]).view(np.uint8).tobytes())
-    s_arr = np.asarray(sample_ids, dtype=str)
-    h.update(f"|S:{len(s_arr)}|".encode("utf-8"))
-    if len(s_arr) > 0:
-        s_idx = np.arange(len(s_arr)) if len(s_arr) <= 65536 else np.linspace(0, len(s_arr) - 1, 16384, dtype=np.int64)
-        h.update("\x1f".join(s_arr[s_idx].tolist()).encode("utf-8"))
+    s_raw = np.asarray(sample_ids)
+    h.update(f"|S:{len(s_raw)}|".encode("utf-8"))
+    if len(s_raw) > 0:
+        s_idx = np.arange(len(s_raw)) if len(s_raw) <= 65536 else np.linspace(0, len(s_raw) - 1, 16384, dtype=np.int64)
+        for item in s_raw[s_idx].tolist():
+            sb = bytes(item) if isinstance(item, (bytes, bytearray, memoryview)) else str(item).encode("utf-8", errors="surrogatepass")
+            h.update(len(sb).to_bytes(4, "little") + sb)
     h.update(f"|design={design}|contrast={contrast}|seed={int(seed)}|alpha={float(alpha):.12g}|align={align}|blk={sample_blocks is not None}".encode("utf-8"))
     if X_expr is not None:
         x_shape = getattr(X_expr, "shape", None)
@@ -142,7 +144,10 @@ def _compute_input_sha256(
         h.update(f"|L:{len(l_codes)}|".encode("utf-8"))
         h.update(np.ascontiguousarray(l_codes[l_idx], dtype="<i8").tobytes())
         for u in l_uniques:
-            ub = f"{type(u).__qualname__}:{u}".encode("utf-8")
+            if isinstance(u, (bytes, bytearray, memoryview)):
+                ub = b"bytes:" + bytes(u)
+            else:
+                ub = f"{type(u).__qualname__}:{u}".encode("utf-8", errors="surrogatepass")
             h.update(len(ub).to_bytes(8, "little") + ub)
     return h.hexdigest()
 
@@ -835,6 +840,7 @@ def fit(
     allow_non_count: bool = False,
     copy: bool = False,
     label_key: str | None = None,
+    allow_separate_latents: bool = False,
 ) -> FulcrumResult:
     """
     Drop-in AnnData API for zero-tuning continuous manifold DA and transcriptional state-shift testing.
@@ -845,7 +851,7 @@ def fit(
     """
     _from_pbx = is_pbx_source(adata)
     if _from_pbx:
-        adata = read_pbx(adata, as_anndata=True, load_counts=True)
+        adata = read_pbx(adata, as_anndata=True, load_counts=True, allow_separate_latents=allow_separate_latents)
     elif copy:
         adata = adata.copy()
 

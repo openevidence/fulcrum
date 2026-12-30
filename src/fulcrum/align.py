@@ -13,7 +13,6 @@ from .trees import Tree
 
 PAIRS = 2 ** 20                  # numbers in one array of a batch of pairs: run time and memory only
 TURNS, CLOSE = 200, 1e-6         # of the matching: accuracy only
-PEERS = 128                      # donors that one is compared with, at most: run time only
 
 
 def lower_quarter(d: np.ndarray) -> np.ndarray:
@@ -101,23 +100,65 @@ def match(D2: np.ndarray, valid: np.ndarray, eps: np.ndarray, rho: np.ndarray, l
     return out_f, out_g, top
 
 
-def peers_of(n: np.ndarray, strata: np.ndarray | None, blocks: np.ndarray | None) -> np.ndarray:
-    """Which donors one is compared with (donors x donors): not with others of its block, and with those of its stratum if there are any. If they are many, with so many of them, spread evenly
-    over all in their order, which hangs on their cells alone."""
-    D = len(n)
-    unit = np.arange(D) if blocks is None else np.asarray(blocks)
-    ok = (unit[:, None] != unit) & (n > 0) & (n[:, None] > 0)
-    if strata is not None:
-        same = ok & (np.asarray(strata)[:, None] == np.asarray(strata))
-        ok = np.where(same.any(axis=1, keepdims=True), same, ok)
-    for d in np.flatnonzero(ok.sum(axis=1) > PEERS):
-        at = np.flatnonzero(ok[d])
-        ok[d] = False
-        ok[d, at[np.linspace(0, len(at) - 1, PEERS).astype(np.int64)]] = True
-    return ok
+class Peers:
+    """Eligible donors in each direction, without storing a square mask."""
+
+    def __init__(self, n, strata, blocks):
+        active = self.active = np.asarray(n) > 0
+        if active.ndim != 1:
+            raise ValueError('Expected 1-D donor cell counts')
+        d = len(n)
+        def codes(labels):
+            if np.shape(labels) != (d,):
+                raise ValueError("Expected one label per donor")
+            return np.unique(labels, return_inverse=True)[1].reshape(-1)
+        unit = self.unit = np.arange(d) if blocks is None else codes(blocks)
+        group = self.group = np.zeros(d, dtype=int) if strata is None else codes(strata)
+        pair = np.unique(np.stack((unit, group), axis=1), axis=0, return_inverse=True)[1].reshape(-1)
+        def count(index):
+            return np.bincount(index[active], minlength=d)[index]
+        within = count(group) - count(pair)
+        self.local = within > 0
+        self.size = np.where(active, np.where(self.local, within, active.sum() - count(unit)), 0)
+
+    def any(self):
+        return bool(self.size.any())
+
+    def eligible(self, i, j):
+        return (self.active[i] & self.active[j] & (self.unit[i] != self.unit[j])
+                & (~self.local[i] | (self.group[i] == self.group[j])))
+
+    def batches(self, width):
+        """Unordered edges in row-major order, one block of work at a time."""
+        if width < 1:
+            raise ValueError("A batch must hold at least one comparison")
+        d = len(self.size)
+        left, right, used = [], [], 0
+        for i in range(d - 1):
+            if not self.active[i]:
+                continue
+            j = np.arange(i + 1, d)
+            j = j[self.eligible(i, j) | self.eligible(j, i)]
+            start = 0
+            while start < len(j):
+                take = min(width - used, len(j) - start)
+                left.append(np.full(take, i, dtype=np.intp))
+                right.append(j[start:start + take])
+                used += take
+                start += take
+                if used == width:
+                    yield np.concatenate(left), np.concatenate(right)
+                    left, right, used = [], [], 0
+        if used:
+            yield np.concatenate(left), np.concatenate(right)
 
 
-def one_pass(Z: np.ndarray, code: np.ndarray, D: int, tree: Tree, peers: np.ndarray, threads: int, torch_dev=None) -> tuple[np.ndarray, np.ndarray]:
+def peers_of(n: np.ndarray, strata: np.ndarray | None, blocks: np.ndarray | None) -> Peers:
+    """Use other active blocks within stratum if possible, else all other active blocks."""
+    return Peers(n, strata, blocks)
+
+
+def one_pass(Z: np.ndarray, code: np.ndarray, D: int, tree: Tree, peers: Peers, threads: int, torch_dev=None) -> tuple[np.ndarray, np.ndarray]:
     """Z after one pass, and for every cell the share of its population that has no counterpart in other donors."""
     N, K = Z.shape
     of_leaf, leaf, iso = np.arange(len(tree.overlap), dtype=np.int64), tree.leaf, tree.spread
@@ -159,12 +200,11 @@ def one_pass(Z: np.ndarray, code: np.ndarray, D: int, tree: Tree, peers: np.ndar
             gap[s + i] = max(float(np.nanmedian(near[i])), math.sqrt(unit))
     with np.errstate(divide="ignore"):
         lW = np.log(W)
-    ia, ib = np.nonzero(np.triu(peers | peers.T, 1))
     step = max(PAIRS // (M * M), 1)
 
-    def some(s):
-        """What the pairs of donors from s on add to: displacements, shares that are matched and that are not, and log ratios of widths, for every donor and population."""
-        a, b = ia[s:s + step], ib[s:s + step]
+    def some(batch):
+        """Both directed contributions to location, mass, absence and width."""
+        a, b = batch
         ok = here[a][:, :, None] & here[b][:, None]
         if tree.label is not None:                                   # no population is matched with one of another type
             ok &= tree.label[:, None] == tree.label
@@ -184,7 +224,7 @@ def one_pass(Z: np.ndarray, code: np.ndarray, D: int, tree: Tree, peers: np.ndar
             P = np.where(ok, np.exp(np.clip(-D2 / eps[:, None, None] - top[:, :, None] + f[:, :, None] + g[:, None], -700, 50)), 0.0)
         out = [0.0] * 4
         for i, j, Q in ((a, b, P), (b, a, P.transpose(0, 2, 1))):
-            got, count = Q.sum(axis=2), peers[i, j][:, None].astype(np.float64)
+            got, count = Q.sum(axis=2), peers.eligible(i, j)[:, None].astype(np.float64)
             alone, per = np.clip(1 - got / np.maximum(W[i], 1e-12), 0, 1), np.maximum(got, 1e-30)
             w = np.where((got > 1e-30) & here[i], (1 - alone) * count, 0.0)
             to = sp.csr_matrix((np.ones(len(i)), (i, np.arange(len(i)))), shape=(D, len(i)))
@@ -192,12 +232,22 @@ def one_pass(Z: np.ndarray, code: np.ndarray, D: int, tree: Tree, peers: np.ndar
             ratio = 0.5 * np.log(np.maximum((Q @ own[j][:, :, None])[:, :, 0] / per, 1e-12) / np.maximum(own[i], 1e-12)) * w
             out = [x + to @ y for x, y in zip(out, (away, w, alone * count, ratio))]
         return out
+    def accumulate(parts):
+        # Keep the same order as the pair sequence. Only one output block
+        # per worker and the running total need to stay in memory.
+        total = [np.zeros((D, M * K)), np.zeros_like(n), np.zeros_like(n), np.zeros_like(n)]
+        for part in parts:
+            for dest, values in zip(total, part):
+                dest += values
+        return total
+
+    batches = peers.batches(step)
     if torch_dev is not None:
-        moved, matched, lost, wider = (sum(x) for x in zip(*(some(s) for s in range(0, len(ia), step))))
+        moved, matched, lost, wider = accumulate(map(some, batches))
     else:
         with worker_pool(threads) as pool:
-            moved, matched, lost, wider = (sum(x) for x in zip(*bounded_map(pool, threads, some, range(0, len(ia), step))))
-    m = peers.sum(axis=1).astype(np.float64)
+            moved, matched, lost, wider = accumulate(bounded_map(pool, threads, some, batches))
+    m = peers.size.astype(np.float64)
     one_out, birth = (m / (m + 1))[:, None], np.where(m[:, None] > 0, lost / np.maximum(m[:, None], 1), 0.0)
     ok = (matched > 1e-12) & (m[:, None] > 0)
     V = np.where(ok[:, :, None], (one_out / np.maximum(matched, 1e-12))[:, :, None] * moved.reshape(D, M, K), 0.0)

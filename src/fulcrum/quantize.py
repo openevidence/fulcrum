@@ -139,7 +139,8 @@ def project_leaf_values_streaming(
         t_dev = _resolve_torch_device(device)
         _Z_arr = np.asarray(Z)
         _Z_rel = (_Z_arr - qm.origin.astype(np.float64)).astype(np.float32) if _Z_arr.dtype == np.float64 else (_Z_arr.astype(np.float32, copy=False) - qm.origin.astype(np.float32))
-        out = qm.tree.spread_out(_Z_rel, V.reshape(len(V), -1), torch_dev=t_dev, label=label)
+        _lbl = None if label is None else np.asarray(label)
+        out = qm.tree.spread_out(_Z_rel, V.reshape(len(V), -1), torch_dev=t_dev, label=_lbl)
         return out[:, 0] if V.ndim == 1 else out
     M = len(qm.leaf_masses)
     if M == 1:

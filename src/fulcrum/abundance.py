@@ -10,8 +10,9 @@ differences between donors leave to chance. From there on everything is linear i
      much better a change explains it. How large changes are the study tells: sizes from one e-fold down, averaged by the evidence for them in the whole hierarchy.
   4. Populations of a donor do not vary each for itself: whole lineages are larger in some donors and smaller in others, and by chance more so on one side of the contrast. What effects have in common
      in this way is taken out of them, as in synthetic controls: donors are weighed such that what they differ in anyway cancels out in the populations that did not change (a ridge regression of the
-     effects on what the design leaves of the donors; how much their resemblance is to be believed the study tells). Every population is judged by what the others tell. What is left varies less, and
-     zero is looked for once more.
+     effects on what the design leaves of the donors; how much their resemblance is to be believed the study tells). Which populations did not change is unknown, too: one likelihood holds both, and is
+     climbed until it is level. There a tree has as many votes as it has populations, and its leaves share them alike. Every population is judged by what the others tell. What is left varies less,
+     and zero is looked for once more.
   5. For every leaf the probability that nothing changed is averaged over all ways to cut its tree into populations; how many there are nobody knows beforehand (the logarithm of their number is
      uniform). Both sides of a merger rest on the same donors, so their evidence counts for less than its product: by the ratio of variances over draws from the noise of the study.
   6. The statistic of a cell is the mean over the trees of the log odds that its population did not change. It is compared with the lowest value anywhere, in studies in which nothing changed:
@@ -21,6 +22,7 @@ differences between donors leave to chance. From there on everything is linear i
 from __future__ import annotations
 
 import math
+from copy import deepcopy
 import threading
 from dataclasses import dataclass
 
@@ -28,6 +30,7 @@ import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.special import digamma, gammaln, logsumexp, polygamma
 
+from ._stream import kernel
 from .glmm import laplace_score_newton, smyth_eb_shrink
 from .hierarchy import lone_share, pooled_counts, stopping_prior
 from .quantize import worker_pool
@@ -36,10 +39,9 @@ SIZES = tuple(4.0 ** -k for k in range(4))                           # variances
 LARGEST = 20.0                   # no log fold-change is larger: nobody has so many cells
 PILOT = 256                      # draws from which it is read how far siblings share their noise: accuracy only
 WATCHED = 2 ** 14                # cells, beside one of every leaf, among which the lowest value of a draw is looked for: run time only
-AT_ONCE, KEPT, PART = 64, 2 ** 23, 2 ** 11    # draws in one array, numbers that are kept in memory not to be made anew, nodes at once: run time only
+AT_ONCE, KEPT, PART = 64, 2 ** 23, 2 ** 11    # draws in one array, numbers kept in a tile, nodes at once: run time only
 TELL = 8                         # trees, of all sizes, whose leaves tell what donors have in common: accuracy and run time only
 SMALL = 0.1                      # of an effect at most this share is not taken out, for directions that are left out: run time and accuracy only
-STILL, MOST = 0.05, 100          # what donors have in common stands still if it moves by less than this part of an error; and it is sought no longer than so many rounds: accuracy only
 _WEBB = np.array([-math.sqrt(1.5), -1.0, -math.sqrt(0.5), math.sqrt(0.5), 1.0, math.sqrt(1.5)])
 
 
@@ -89,7 +91,8 @@ def donor_offsets(C: np.ndarray, n: np.ndarray, mass: np.ndarray, w: np.ndarray,
 
 def null_fit(C: np.ndarray, kappa: np.ndarray, offset: np.ndarray, X0: np.ndarray, part: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Quasi-Poisson-lognormal fits of all nodes with the nuisance design alone. C, kappa: donors x nodes, counts and their variance over their mean; offset: nodes x donors; part: the usual share of a
-    node among the cells. For every node: weights of the donors, residuals in units of their standard deviation, the share of the variance that is counting, and the variance between donors."""
+    node among the cells. Assumes offset carries complement-anchored donor_offsets() (log-odds counting variance (kappa - part) / (mu * (1 - part)^2)); a raw fixed offset = log(n) instead has log-share
+    variance (kappa - part) / mu. For every node: weights of the donors, residuals in units of their standard deviation, the share of the variance that is counting, and the variance between donors."""
     D, V, P = C.shape[0], C.shape[1], X0.shape[1]
     C, kappa, XX = C.T, np.clip(kappa.T, 1e-4, 1.0), (X0[:, :, None] * X0[:, None, :]).reshape(D, P * P)
     # cells that a population has, others do not have: against them, what is counted varies by (kappa - part) / (mu (1 - part)^2), for hard counts 1 / (mu (1 - part))
@@ -215,30 +218,6 @@ def moderated(ratio: np.ndarray, df: float, trend: np.ndarray) -> tuple[np.ndarr
     return (d0.astype(f) * s0 + f(df) * ratio) / (d0 + df).astype(f), (d0 + df).astype(f)
 
 
-def pairs(X: np.ndarray) -> np.ndarray | None:
-    """The products of all pairs of rows of X, pairs x columns; none if they are too many to be kept."""
-    i, j = np.triu_indices(len(X))
-    return X[i] * X[j] if len(i) * X.shape[1] < KEPT else None
-
-
-def moments(w: np.ndarray, X: np.ndarray, P: np.ndarray | None) -> np.ndarray:
-    """Sums of w x x' over the columns x of X, for every row of w. With the pairs P of X it is one product of matrices, and the fastest way if they are few."""
-    out = np.empty((len(w), len(X), len(X)), dtype=w.dtype)
-    if P is None:
-        for some, weight in zip(out, np.sqrt(w)):
-            Y = X * weight
-            some[:] = Y @ Y.T
-    else:
-        i, j = np.triu_indices(len(X))
-        out[:, i, j] = out[:, j, i] = w @ P.T
-    return out
-
-
-def forms(A: np.ndarray, X: np.ndarray) -> np.ndarray:
-    """x' A x for the columns x of X, for every one of the matrices A (matrices x columns)."""
-    return np.stack([np.einsum("ij,ij->j", some @ X, X) for some in A])
-
-
 def worth(R: np.ndarray, df: float) -> float:
     """What donors have in common: R holds their deviations (populations x donors, in units of their standard deviation, df degrees of freedom), covariance between populations unknown. Beforehand it has an
     inverse Wishart law around none at all, worth so many donors: the number that makes R likeliest."""
@@ -251,20 +230,268 @@ def worth(R: np.ndarray, df: float) -> float:
 
 def directions(B: np.ndarray) -> np.ndarray:
     """The rotation of the orthonormal columns B to a basis that hangs on their space alone, not on how the contrast was written down."""
-    P, out = B @ B.T, np.empty_like(B)
+    out = np.empty_like(B)
+    own = np.einsum("ij,ij->i", B, B)
     for k in range(B.shape[1]):
-        own = np.diag(P)
         i = int(np.argmax(own >= own.max() * (1 - 1e-9)))
-        out[:, k] = P[:, i] / math.sqrt(own[i])
-        P = P - np.outer(out[:, k], out[:, k])
+        # Only this column of the remaining projector is needed.
+        column = B @ B[i] - out[:, :k] @ out[i, :k]
+        out[:, k] = column / math.sqrt(own[i])
+        own -= np.square(out[:, k])
     return B.T @ out
+
+
+def _paired_units(base: np.ndarray) -> np.ndarray:
+    """First sample on the same residual line, including the sample itself.
+
+    Off the diagonal the residual projector is minus the nuisance Gram.
+    Thus a pair meeting correlation c has h_i h_j >= c^2 (1-h_i)(1-h_j),
+    by Cauchy, for nuisance leverages h. One of the two must have leverage
+    >= c/(1+c). There are at most rank*(1+c)/c such rows. Check every
+    possible partner of those rows, updating both ends in original order.
+    """
+    size, rank = base.shape
+    c = 1 - 1e-6
+    h = np.einsum("ij,ij->i", base, base)
+    left = np.sqrt(np.maximum(1 - h, 0))
+    used = left > 1e-6
+    # Include undecidable comparisons in the search, never as extra twins.
+    err = (rank + 1) * np.finfo(h.dtype).eps
+    high = np.flatnonzero(h >= c / (1 + c) - err / (1 - err))
+    first = np.arange(size)
+    step = max(KEPT // size, 1)
+    for start in range(0, len(high), step):
+        rows = high[start:start + step]
+        inner = base[rows] @ base.T
+        twins = (np.abs(inner) >= c * np.outer(left[rows], left)) & used[rows, None] & used
+        i, j = np.nonzero(twins)
+        np.minimum.at(first, rows[i], j)
+        np.minimum.at(first, j, rows[i])
+    return np.unique(first, return_inverse=True)[1]
+
+
+class _Apart:
+    """Apply the residual projector without forming its donor square."""
+
+    def __init__(self, nuisance, contrast):
+        self.base = np.column_stack((nuisance, contrast))
+        self.hold = np.einsum("ij,ij->i", self.base, self.base)
+
+    def __matmul__(self, x):
+        return x - self.base @ (self.base.T @ x)
+
+    def second(self, part):
+        """Sum part[i] P[i,j]^2 part[j], a variance moment.
+
+        The low-leverage block is diagonal plus a squared Gram. Where
+        the diagonal 1-2h would be negative, evaluate the residual row
+        directly instead to avoid cancellation. Since sum h = rank,
+        that takes fewer than twice the number of fitted columns.
+        """
+        b, h = self.base, self.hold
+        high = np.flatnonzero(h > 0.5)
+        low = part.copy()
+        low[high] = 0
+        gram = b.T @ (low[:, None] * b)
+        value = (1 - 2 * h) @ np.square(low) + np.square(gram).sum()
+        step = max(KEPT // len(part), 1)
+        for start in range(0, len(high), step):
+            rows = high[start:start + step]
+            p = -b[rows] @ b.T
+            p[np.arange(len(rows)), rows] += 1.0
+            # Cross terms occur twice, the high-high block only once.
+            value += part[rows] @ np.square(p, out=p) @ (part + low)
+        return float(value)
+
+
+@dataclass
+class _Signs:
+    """Generator states for a consecutive batch, not all signs for every donor."""
+
+    shared: np.random.Generator
+    separate: np.random.Generator
+    whom: np.ndarray
+
+    def read(self, unit):
+        n = len(self.whom)
+        own = self.shared.choice(_WEBB, size=(n, unit.max() + 1))[:, unit].T
+        lent = self.separate.choice(_WEBB, size=(n, len(unit))).T.copy()
+        return own, lent, self.whom
+
+
+def _batches(rng, unit, lends, draws, step):
+    """Replay exactly the two consecutive streams, even for odd block lengths."""
+    def starts(width):
+        blocks = []
+        for start in range(0, draws, step):
+            blocks.append(deepcopy(rng))
+            # choice can use rejection, so a jump by width is not exact.
+            rng.choice(_WEBB, size=(min(draws - start, step), width))
+        return blocks
+
+    a = starts(unit.max() + 1)
+    b = starts(len(unit))
+    whom = rng.choice(len(unit), size=draws, p=lends)
+    return [_Signs(x, y, whom[i:i + step]) for i, x, y in zip(range(0, draws, step), a, b)]
+
+
+def _draw_space(projection, made):
+    """Remove exactly the directions a draw occupies in the residual.
+
+    A draw can put one of its contrasts entirely in the fitted space.
+    The extra columns returned by QR in that case are arbitrary. Work on
+    the small triangular factor, resolving its rank at the precision of
+    the *input*, not that of a cancellation left by the projection.
+    If L spans the left null space of R, then U = Q (I - L L.T) has
+    U U.T equal to the orthogonal projector on the image of Q R.
+    """
+    Q, R = np.linalg.qr(projection @ made)
+    left, s, _ = np.linalg.svd(R, full_matrices=False)
+    scale = np.linalg.norm(made, axis=(1, 2))
+    tol = max(made.shape[1:]) * np.finfo(made.dtype).eps * scale
+    keep = s > tol[:, None]
+    null = left * (~keep)[:, None, :]
+    Q -= Q @ (null @ null.transpose(0, 2, 1))
+    return Q, keep.sum(axis=1)
 
 
 def log_odds(u: np.ndarray) -> np.ndarray:
     return np.log(np.maximum(u, np.finfo(u.dtype).tiny)) - np.log(np.maximum(1 - u, np.finfo(u.dtype).eps))
 
 
-class Abundance:
+class Forest:
+    """Trees of populations. Rows are nodes, then one root per tree. up: nodes and their two parts, by height; down: nodes by depth; stop: of a node, how likely it is not divided further if it has come to that."""
+
+    def only(self, trees: np.ndarray) -> "Forest":
+        """Some of the trees by themselves; nodes, tips: which nodes and which leaves of all they have."""
+        out, own = Forest(), np.concatenate([np.arange(self.start[t], self.start[t + 1]) for t in trees])
+        own = own[np.argsort(self.height[own], kind="stable")]       # by height: leaves first, and the two parts of a node before it
+        place = np.full(self.V + self.T, -1, dtype=np.int64)
+        place[own], place[self.V + np.asarray(trees)] = np.arange(len(own)), len(own) + np.arange(len(trees))
+        here = lambda *a: (x[place[a[-1]] >= 0] for x in (place[y] for y in a))
+        out.V, out.T, out.nodes, out.stop, out.lone, out.parent = len(own), len(trees), own, self.stop[own], self.lone[own], place[self.parent[own]]
+        out.up, out.down = [tuple(here(*a)) for a in self.up], [next(here(v)) for v in self.down]
+        out.tips = np.concatenate([np.arange(self.first[t], self.first[t + 1]) for t in trees])
+        out.leaves = place[self.leaves[out.tips]]
+        # for chances(): how likely a node is one population if nothing changed below it and it has come to that, and the two parts of every node; the roots, which are none, come last
+        same, all_ = 1 - out.lone[:, 0], np.ones(out.V + out.T)
+        all_[out.leaves] = same[out.leaves]
+        out.parts = np.zeros((2, out.V + out.T), dtype=np.int64)
+        for node, i, j in out.up:
+            out.parts[:, node] = i, j
+            all_[node] = all_[i] * all_[j]
+            some = node[node < out.V]
+            all_[some] = out.stop[some] * same[some] + (1 - out.stop[some]) * all_[some]
+        out.odds, out.alone = out.lone[:, 0] / same, np.concatenate([out.stop * same / all_[:-out.T], np.zeros(out.T)])
+        out.go = 1 - out.alone
+        ends = np.concatenate([np.flatnonzero(np.diff(self.height[own])) + 1, np.array([out.V, out.V + out.T], dtype=np.int64)])
+        out.levels = [slice(a, b) for a, b in zip(np.concatenate([np.array([0], dtype=np.int64), ends[:-1]]), ends)]
+        return out
+
+    def sums(self, x: np.ndarray) -> np.ndarray:
+        """Of values of the leaves over every node."""
+        out = np.empty((self.V, *x.shape[1:]), dtype=x.dtype)
+        out[self.leaves] = x
+        for node, i, j in self.up:
+            node = node[some := node < self.V]
+            out[node] = out[i[some]] + out[j[some]]
+        return out
+
+    def chances(self, lbf: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """How likely every node is a population that did not change, and one that did (nodes x draws), as in _recursion, only faster and for evidence of any size: numbers are powers of two times
+        what is left, and so never too large, and relative to a tree in which nothing changed, and so never vanish."""
+        V, n, f, (i, j) = self.V, lbf.shape[1], lbf.dtype.type, self.parts
+        lbf = lbf.astype(np.float64, order="C")
+        power = np.maximum(np.rint(lbf / math.log(2)), 0)            # odds that a node changed: grew times two to this power
+        grew = self.odds[:, None] * np.exp(lbf - power * math.log(2))
+        if kernel is not None:
+            stays, moves = np.empty((2, V, n), dtype=f)
+            kernel.chances(
+                np.require(grew, np.float64, ["C", "A"]),
+                np.require(power, np.float64, ["C", "A"]),
+                np.require(self.alone, np.float64, ["C", "A"]),
+                np.require(self.go, np.float64, ["C", "A"]),
+                np.require(i, np.int64, ["C", "A"]),
+                np.require(j, np.int64, ["C", "A"]),
+                np.require(self.parent, np.int64, ["C", "A"]),
+                np.empty((V + self.T, 64), dtype=np.float64),
+                stays,
+                moves,
+            )
+            return stays, moves
+        two = lambda x, k: np.ldexp(x, np.where(np.isfinite(k), np.clip(k, -2100.0, 1024.0), 1024.0).astype(np.int32))           # the same in the same order
+        one = two(1.0, -power) + grew
+        W, K, come = self.alone[:V, None] * one, power.copy(), np.ones((V + self.T, n))
+        for v in self.levels[1:-1]:
+            both = K[i[v]] + K[j[v]]
+            K[v] = top = np.maximum(both, power[v])
+            W[v], more = np.frexp(two(W[v], power[v] - top) + two(W[i[v]] * W[j[v]] * self.go[v, None], both - top))
+            K[v] += more
+        here = two(self.alone[:V, None] * one / W, power - K)
+        for v in self.levels[-2::-1]:
+            come[v] = come[self.parent[v]] * (1 - here[v])
+        here = here * come[self.parent] / one
+        return two(here, -power).astype(f), (here * grew).astype(f)
+
+    def over(self, x: np.ndarray) -> np.ndarray:
+        """Of values of the nodes (nodes x draws), for every leaf the sum over all populations it is part of."""
+        out = np.concatenate([x, np.zeros((self.T, x.shape[1]), dtype=x.dtype)])
+        for v in self.levels[-2::-1]:
+            out[v] += out[self.parent[v]]
+        return out[self.leaves]
+
+    def posterior(self, lbf: np.ndarray, p, trust: np.ndarray | None = None, learn: bool = False, effect: np.ndarray | None = None, logs: bool = True):
+        """Every leaf's probability that nothing changed, averaged over the resolutions of its tree (leaves x draws), and the log evidence of the trees; with effect also the change that is to be
+        expected. p: probability of a change, of every node beforehand. trust: power of the evidence below a merger; learn: read it from these draws and write it there. logs: reckon in logarithms;
+        plain numbers are faster, and do where nothing changed. Where they do not, because some evidence is too large for them, logarithms take over."""
+        with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+            u, W, e = self._recursion(lbf, p, trust, learn, effect, logs)
+        large = np.flatnonzero(~np.isfinite(W.sum(axis=0)))
+        if not logs and len(large):
+            if learn:
+                return self.posterior(lbf, p, trust, learn, effect)
+            u[:, large], W[:, large], _ = self._recursion(lbf[:, large], p, trust, learn, None, True)
+        return u, W, e
+
+    def _recursion(self, lbf: np.ndarray, p, trust: np.ndarray | None, learn: bool, effect: np.ndarray | None, logs: bool):
+        f, V, n = lbf.dtype.type, self.V, lbf.shape[1]
+        if logs:
+            plus, times, over, of, log = (lambda a, b: np.maximum(a, b) + np.log1p(np.exp(-np.abs(a - b)))), np.add, (lambda a, b: np.exp(a - b)), np.log, (lambda a: a)
+        else:
+            plus, times, over, of, log, lbf = np.add, np.multiply, np.divide, (lambda a: a), np.log, np.exp(lbf)
+        const = lambda a: of(a).astype(f)
+        same, stop, go = const(1 - p), const(self.stop[:, None]), const(1 - self.stop[:, None])
+        W, here = np.empty((V + self.T, n), dtype=f), np.ones((V, n), dtype=f)
+        W[:V] = F = plus(same, times(const(p), lbf))
+        for node, i, j in self.up:
+            a, b = W[i], W[j]
+            both = times(a, b)
+            if learn:                                                # how much of the evidence of both sides they do not have in common
+                apart = log(a).var(axis=1) + log(b).var(axis=1)
+                trust[node] = 1 - np.clip((log(both).var(axis=1) - apart) / np.maximum(apart, 1e-30), 0.0, 1.0)
+            if trust is not None:                                    # the product is evidence if they have nothing in common, and the mean whatever they have in common
+                r = trust[node][:, None]
+                both = plus(times(const(r), both), times(const((1 - r) / 2), plus(a, b)))
+            root = node >= V
+            W[node[root]], node, both = both[root], node[~root], both[~root]
+            if len(node):
+                one = times(stop[node], F[node])
+                W[node] = all_ = plus(one, times(go[node], both))
+                here[node] = over(one, all_)
+        same = over(same, F)
+        open_, u = np.ones((V + self.T, n), dtype=f), np.zeros((V + self.T, n), dtype=f)
+        e = None if effect is None else np.zeros((V + self.T, n), dtype=f)
+        for v in self.down:
+            q = self.parent[v]
+            left = open_[q]
+            at = left * here[v]
+            open_[v], u[v] = left - at, u[q] + at * same[v]
+            if effect is not None:
+                e[v] = e[q] + at * (1 - same[v]) * effect[v]
+        return u[self.leaves], log(W[V:]), None if effect is None else e[self.leaves]
+
+
+class Abundance(Forest):
     """trees: see trees.Tree, each with more than one leaf; n: cells of the samples (trees x samples). X0, Xt: nuisance design and contrast, samples x columns. strata: samples of one stratum are
     compared with each other to find the size of a donor. blocks: samples that belong together. If the contrast is between blocks, the samples of a block are one donor. If it is within them, what
     a block has in common is nuisance, and what else its samples share is left to chance together."""
@@ -295,6 +522,7 @@ class Abundance:
         self.watched = at[np.union1d(order[::max(len(order) // WATCHED, 1)], one)]                   # some cells x trees: leaf among all
         self.tree = np.repeat(np.arange(self.T), M)
         self.w = np.concatenate([t.reference for t in trees]) / self.T
+        self.votes = np.concatenate([np.full(len(t), np.exp(-t.heat[2] * t.heat[0]).sum() / len(t)) for t in trees])       # as how many populations a leaf counts: all alike
         counts, kappa, stop, parent = [], [], [], []
         for t, s, c, c2 in zip(trees, self.start, counts_of, squares_of):
             c, k = pooled_counts(c, np.where(c > 1e-12, np.clip(c2 / np.maximum(c, 1e-12), 1e-4, 1.0), 1.0), t.overlap, t.merges)
@@ -316,19 +544,15 @@ class Abundance:
         U = U[:, s > 1e-10 * max(s[0], 1e-300)] if len(s) else U[:, :0]
         if self.unit.max() + 1 == self.D:
             # samples of which the nuisance design leaves one number and its negative, as of the two of a pair, belong together, too: with two signs it would vanish or double by chance
-            left = np.eye(self.D) - U @ U.T
-            size = np.sqrt(np.maximum(np.diag(left), 0))
-            some = size > 1e-6                                       # of the sample of a donor that gave only one nothing is left: it goes with nobody
-            twins = np.outer(some, some) & (np.abs(left) >= (1 - 1e-6) * np.outer(size, size))
-            self.unit = np.unique((twins | np.eye(self.D, dtype=bool)).argmax(axis=1), return_inverse=True)[1]
+            self.unit = _paired_units(U)
         B, s, turn = np.linalg.svd(Xt - U @ (U.T @ Xt), full_matrices=False)
         some = s > 1e-9 * max(float(np.abs(Xt).max()), 1e-300) * math.sqrt(self.D)
         self.q = int(some.sum())
         if self.q:
-            scale = math.sqrt(self.D) / 2
-            self.x = Xt @ (turn[some].T / s[some]) @ directions(B[:, some]) * scale
+            by = (turn[some].T / s[some]) @ directions(B[:, some]) * (math.sqrt(self.D) / 2)
+            self.x = Xt @ by
             if Xt.shape[1] == 1:
-                self.x, self.per_unit = Xt / float(s[0]) * scale, scale / float(s[0])                # effect per unit of the covariate
+                self.per_unit = float(by[0, 0])                      # effect per unit of the covariate; negative if the contrast is written the other way round than it is looked at
             populations = float(np.mean([np.exp(-t.heat[2] * t.heat[0]).sum() for t in trees]))
             side = side_scatter(z[self.leaves], W[self.leaves], s2[self.leaves], X0, self.x, self.w, populations)
             self._prepare(W, z, s2, X0, U, side)
@@ -352,7 +576,7 @@ class Abundance:
                 b.append(s + j)
         node, a, b = np.array(node), np.array(a), np.array(b)
         self.up = [(node[k], a[k], b[k]) for k in (np.flatnonzero(height[node] == l) for l in range(1, height.max() + 1))]
-        self.parent = np.where(parent < 0, V + np.repeat(np.arange(T), 2 * self.M - 2), parent)
+        self.parent, self.height = np.where(parent < 0, V + np.repeat(np.arange(T), 2 * self.M - 2), parent), height
         depth = np.zeros(V + T, dtype=np.int64)
         for node, a, b in reversed(self.up):
             depth[a] = depth[b] = depth[node] + 1
@@ -362,18 +586,13 @@ class Abundance:
     def _tellers_for(self, t_idx: np.ndarray) -> dict:
         """Build teller/overlap/ancestor structures restricted to tree subset `t_idx` (all trees when L==1; one equal-depth look's trees when L>1, preserving exact arm exchangeability)."""
         among = t_idx[np.unique(np.linspace(0, len(t_idx) - 1, min(TELL, len(t_idx))).round().astype(int))]
-        tell = np.concatenate([np.arange(self.start[t], self.start[t + 1]) for t in among])
-        those = np.concatenate([np.arange(self.first[t], self.first[t + 1]) for t in among])
+        tellers = self.only(among)
         all_nodes = np.concatenate([np.arange(self.start[t], self.start[t + 1]) for t in t_idx])
         all_leaves = np.concatenate([np.arange(self.first[t], self.first[t + 1]) for t in t_idx])
         L_all, L_g = self.first[-1], len(all_leaves)
         leaf_to_g = np.full(L_all, -1, dtype=np.int64)
         leaf_to_g[all_leaves] = np.arange(L_g, dtype=np.int64)
-        those_g = leaf_to_g[those]
-        place = np.full(self.V + self.T, len(tell), dtype=np.int64)
-        place[tell] = np.arange(len(tell), dtype=np.int64)
-        tips = place[self.leaves[those]]
-        ways = [(place[v], place[self.parent[v]]) for v in (v[place[v] < len(tell)] for v in self.down)]
+        those_g = leaf_to_g[tellers.tips]
         w_sub = leaf_to_g[self.watched[:, t_idx]]
         cells = csr_matrix((np.ones(w_sub.size), w_sub.ravel(), np.arange(0, w_sub.size + 1, len(t_idx))), shape=(len(w_sub), L_g))
         shares = (cells.T @ cells[:, those_g]).tocsr()
@@ -389,8 +608,7 @@ class Abundance:
         node_c, leaf_c = np.concatenate(node_l), np.concatenate(leaf_l)
         under_full = csr_matrix((np.ones(len(node_c)), (node_to_g[node_c], leaf_c)), shape=(len(all_nodes), L_g))
         under = [(all_nodes[i:i + PART], under_full[i:i + PART]) for i in range(0, len(all_nodes), PART)]
-        return {"t_idx": t_idx, "among": among, "tell": tell, "tips": tips, "ways": ways,
-                "shares": shares, "under": under, "at": self.leaves[those], "all_nodes": all_nodes}
+        return {"t_idx": t_idx, "among": among, "tellers": tellers, "shares": shares, "under": under, "at": self.leaves[tellers.tips], "all_nodes": all_nodes}
 
     def _prepare(self, W: np.ndarray, z: np.ndarray, s2: np.ndarray, X0: np.ndarray, base: np.ndarray, side: np.ndarray) -> None:
         D, q, root = self.D, self.q, np.sqrt(W)
@@ -402,7 +620,6 @@ class Abundance:
         self.z, self.c = off(z[:, None])[:, 0], (c := off(root[:, None] * self.x.T))
         self.info = c @ c.transpose(0, 2, 1)
         self.known, self.turn = np.maximum(np.trace(self.info, axis1=1, axis2=2) / q, 1e-12), np.linalg.inv(self.info + 1e-12 * np.eye(q))
-        self.one = 1 / (1 + self.known / np.maximum(W.mean(axis=1), 1e-300))                         # an error squared over itself and the scatter of one donor squared: the prior of unit information
         # how far a donor has a hold on what is fitted, and how much of the contrast rests on it. What is fitted away from a donor is made up for by (1 + h) times what is left, squared, and by
         # h^2 times what is left of others: (1 + h) (1 - h) + h^2 = 1
         share = (c * (self.turn @ c)).sum(axis=1)
@@ -412,9 +629,9 @@ class Abundance:
         # what the variance is expected to be if donors vary as much in every population; and how many degrees of freedom it has, donors alike (Satterthwaite)
         self.level = np.maximum((share * (1 + W * (np.median(s2[self.leaves]) - s2)[:, None])).sum(axis=1) / q, 1e-6)
         B = np.linalg.svd(self.x - base @ (base.T @ self.x), full_matrices=False)[0][:, :q]
-        P, part = np.eye(D) - base @ base.T - B @ B.T, np.square(B).sum(axis=1) / q
-        part = self.weigh(part, 1 - np.diag(P))
-        self.nu = 1 / float(part @ np.square(P) @ part)
+        P, part = _Apart(base, B), np.square(B).sum(axis=1) / q
+        part = self.weigh(part, P.hold)
+        self.nu = 1 / P.second(part)
         # what is left of the donors
         left = self.z - ((self.turn @ (c @ self.z[:, :, None])).transpose(0, 2, 1) @ c)[:, 0]
         size = np.sqrt(np.maximum(1 + W * s2[:, None] * (side - 1), 1e-6))                          # another donor may be from a side that scatters less: what it has left is measured by its own side
@@ -433,7 +650,7 @@ class Abundance:
         on = np.square(c).sum(axis=1)
         scale = np.sqrt((on * np.square(size)).sum(axis=1, keepdims=True) / on.sum(axis=1, keepdims=True))
         self.spread = self._moderated(self._read(None)[1])[0][:, 0]
-        left = (left * scale / size / np.sqrt(self.spread)[:, None]) @ P
+        left = (P @ (left * scale / size / np.sqrt(self.spread)[:, None]).T).T
         self.left = np.ascontiguousarray(left.T)
         # Partition trees by look_of (1 group when L==1 -> identical to v077; L independent exchangeable groups when L>1 -> zero cross-look shallow-arm repetition leak!)
         uniq_looks = np.unique(self.look_of)
@@ -449,17 +666,15 @@ class Abundance:
             node_to_g = np.full(self.V, -1, dtype=np.int64)
             node_to_g[an] = np.arange(len(an), dtype=np.int64)
             g["node_to_g"] = node_to_g
-            g["tell_loc"] = node_to_g[g["tell"]]
+            g["at_loc"] = node_to_g[at_g]
             g["left"] = np.ascontiguousarray(left[an].T)
             g["told"] = told_g
             g["basis"] = np.column_stack([Q_g, np.zeros(D)])
             g["untold"] = np.maximum(np.square(left[an]).sum(axis=1) - np.square(told_g[:-1]).sum(axis=0), 0.0)
             g["ridge"] = np.diag(np.concatenate([np.full(Q_g.shape[1], self.common), np.array([0.0])]))
-            g["pairs"] = pairs(told_g[:, node_to_g[at_g]])
             g["under_loc"] = [(some, node_to_g[some], u) for some, u in g["under"]]
-            g["share"] = None
         # Expose group-0 attributes for single-group backwards compatibility (e.g. unit tests)
-        self.among, self.tell, self.tips = self._groups[0]["among"], self._groups[0]["tell"], self._groups[0]["tips"]
+        self.among, self.tellers = self._groups[0]["among"], self._groups[0]["tellers"]
         self.told, self.basis, self.untold, self.ridge = self._groups[0]["told"], self._groups[0]["basis"], self._groups[0]["untold"], self._groups[0]["ridge"]
         # along which direction among the donors a draw is made, on the mean over all leaves: from its signs and sizes. P: at right angles to nuisance and contrasts
         rest, mean = np.sqrt(np.maximum(1 - self.hold, 1e-9)), lambda a: np.tensordot(self.w / self.w.sum(), a[self.leaves], 1)
@@ -526,19 +741,21 @@ class Abundance:
         f, S, k = v.dtype.type, v.shape[1], self.common
         error, size = np.sqrt(v / self.known[:, None]).astype(f), np.sqrt(self.spread[:, None] / v).T.astype(f)
         U = np.zeros((1, self.D, 0), dtype=f)
+        rank = np.zeros(1, dtype=np.intp)
         if draw is not None:
             own, lent, whom = draw
             made = self.on_own.T[None] * own.T[:, :, None]
             made[np.arange(S), whom] += self.on_other[whom, None] * (lent.T @ self.on_lent.T)
-            U = np.linalg.qr(self.apart_from @ made)[0].astype(f)
+            U, rank = _draw_space(self.apart_from, made)
+            U = U.astype(f)
         has_u = U.shape[2] > 0
         b_out, v_out = b.copy(), v.copy()
-        denom = k + max(self.df - U.shape[2], 0)
+        denom = (k + np.maximum(self.df - rank, 0)).astype(f)[:, None]
         for g in self._groups:
-            tell, tell_loc, tips, ways = g["tell"], g["tell_loc"], g["tips"], g["ways"]
+            at, at_loc = g["at"], g["at_loc"]
             st = g["f32"] if (use_f32 and "f32" in g) else g
             left_g, told_all, basis_g, untold_g = st["left"], st["told"], st["basis"], st["untold"]
-            ridge_g, pairs_g, shares_g, under_loc = g["ridge"], st["pairs"], st["shares"], st["under_loc"]
+            ridge_g, shares_g, under_loc = g["ridge"], st["shares"], st["under_loc"]
             inside = basis_g.T @ U                                   # draws x (p+1) x q_u
             along = U.transpose(0, 2, 1) @ left_g                    # draws x q_u x V_g
             # Exact orthonormal projection onto col((I - U U^T) Q) for ALL SMALL >= 0!
@@ -575,96 +792,73 @@ class Abundance:
             def left_var(known, some_loc, some_glob):
                 return np.clip((k + (beyond[:, some_loc] + k * known) * np.square(size[:, some_glob])) / denom, 0.0, 1.0).T
 
-            t = np.ascontiguousarray(((b[tell] - zero) / error[tell, None]).transpose(2, 1, 0), dtype=f)
-            told_t, scale_t, one = told_all[:, tell_loc], size[:, tell], self.one[tell, None].astype(f)
-            x, t_x, scale_x = told_t[:, tips], t[:, :, tips], scale_t[:, tips]
-            Z_t = Z_all[:, :, tell_loc] if Z_all is not None else None
-            Z_x = Z_t[:, :, tips] if Z_t is not None else None
-            whole = np.broadcast_to(np.eye(len(told_t)), (S, *ridge_g.shape))
-            M_mat = np.empty((S, *ridge_g.shape), dtype=f)
-            y_mat = np.empty((S, len(told_t), self.q), dtype=f)
-            common = np.zeros_like(t)
-            count = np.empty((S, len(tips)), dtype=f)
-            moving, share, step, last = np.arange(S), f(1), np.ones(S, dtype=f), np.zeros_like(t)
-            for turn in range(1, MOST + 1):
-                same = np.full((len(tell) + 1, len(moving)), np.inf, dtype=f)
-                same[:-1] = 1 / (1 + np.exp(np.minimum(f(0.5) * (self.q * np.log(one) + np.square(t[moving] - common[moving]).sum(axis=1).T / share * (1 - one)), f(50))))
-                for node, parent in ways:
-                    same[node] = np.minimum(same[node], same[parent])
-                count[moving] = same[tips].T / f(len(g["among"]))
-                w = count[moving] * scale_x[moving]
-                ws = w * scale_x[moving]
-                M_m = moments(ws, x, pairs_g)
-                y_m = ((t_x[moving] * w[:, None]) @ x.T).transpose(0, 2, 1)
-                if E_pad is not None:
-                    e_m, zx_m = E_pad[moving], Z_x[moving]
-                    C_m = np.einsum("si,pi,sri->spr", ws, x, zx_m)
-                    B_m = np.einsum("si,sri,sqi->srq", ws, zx_m, zx_m)
-                    eC = e_m @ C_m.transpose(0, 2, 1)
-                    M_m = M_m + eC + eC.transpose(0, 2, 1) + e_m @ B_m @ e_m.transpose(0, 2, 1)
-                    y_z = np.einsum("sqi,si,sri->srq", t_x[moving], w, zx_m)
-                    y_m = y_m + e_m @ y_z
-                M_mat[moving], y_mat[moving] = M_m, y_m
-                beta = np.linalg.solve(M_m.astype(np.float64) + ridge_g, y_m.astype(np.float64)).astype(f)
-                if E_pad is not None:
-                    now = (beta.transpose(0, 2, 1) @ told_t + (beta.transpose(0, 2, 1) @ E_pad[moving]) @ Z_t[moving]) * scale_t[moving][:, None]
-                else:
-                    now = beta.transpose(0, 2, 1) @ told_t * scale_t[moving][:, None]
-                off = now - common[moving]
-                still = np.abs(off).max(axis=(1, 2)) < STILL
-                if turn > 1:                                         # the last two turns say how far to go (Irons and Tuck 1969): all the way, less where that would swing, and at least 1/turn of it
-                    bend = off - last[moving]
-                    part = -step[moving] * (last[moving] * bend).sum(axis=(1, 2)) / np.maximum(np.square(bend).sum(axis=(1, 2)), f(1e-30))
-                    step[moving] = np.where(part > 0, np.clip(part, f(1 / turn), f(1)), f(1))
-                last[moving] = off
-                common[moving] += step[moving, None, None] * off
-                if draw is None:
-                    A_m = np.linalg.solve(M_m.astype(np.float64) + ridge_g, whole[:len(moving)]).astype(f)
-                    g["share"] = np.maximum(left_var(forms(A_m, told_t), tell_loc, tell), 0.05)
-                    if len(self._groups) == 1:
-                        self.share = g["share"]
-                    share = share + step[0] * (g["share"].astype(f, copy=False) - share)                  # what is left of the variances is told in the same turns, and goes along
-                else:
-                    share = g["share"].astype(f, copy=False)
-                moving = moving[~still]
-                if not len(moving):
-                    break
-            A = np.linalg.solve(M_mat.astype(np.float64) + ridge_g, whole).astype(f)
-            per, L_tips = 1 / error[tell[tips]].T, len(tips)
-            a, w = A @ y_mat, count * per
-            if E_pad is not None:
-                fit_x = (a.transpose(0, 2, 1) @ x + (a.transpose(0, 2, 1) @ E_pad) @ Z_x) * scale_x[:, None]
-            else:
-                fit_x = a.transpose(0, 2, 1) @ x * scale_x[:, None]
-            missed = np.concatenate([per[:, None], t_x - fit_x], axis=1)
-            G_mat = shares_g @ ((w * scale_x).T[:, :, None] * x.T[:, None]).reshape(L_tips, -1)
-            if E_pad is not None:
-                G_z = shares_g @ ((w * scale_x)[:, None, :] * Z_x).transpose(2, 0, 1).reshape(L_tips, -1)
-            sums = shares_g @ (w[:, None] * missed).transpose(2, 0, 1).reshape(L_tips, -1)
+            t = np.ascontiguousarray(((b[at] - zero) / error[at, None]).transpose(2, 1, 0), dtype=f)          # draws x contrasts x leaves that tell
+            x, scale, gain = told_all[:, at_loc], size[:, at], 1 / error[at].T
+            X = (x[None] if Z_all is None else x + E_pad @ Z_all[:, :, at_loc]) * scale[:, None]                # draws x (p+1) x leaves
+            count = self.unchanged_among(g["tellers"], t, X, gain, (f(k) / denom).astype(f), ridge_g) / f(len(g["among"]))
+            X64 = X.astype(np.float64)
+            M64 = (X64 * count[:, None].astype(np.float64)) @ X64.transpose(0, 2, 1) + ridge_g
+            M64[:, -1, -1] = np.maximum(M64[:, -1, -1], 1e-30)
+            A = np.linalg.inv(M64).astype(f)
+            Xw = X * count[:, None]
+            a, w = A @ (Xw @ t.transpose(0, 2, 1)), count * gain
+            missed = np.concatenate([gain[:, None], t - a.transpose(0, 2, 1) @ X], axis=1)
+            G_mat, sums = (shares_g @ (w[:, None] * m).transpose(2, 0, 1).reshape(len(at), -1) for m in (X, missed))
             for some_glob, some_loc, under in under_loc:
-                told_s = told_all[:, some_loc].T
+                told_s = told_all[:, some_loc].T[None]
+                if Z_all is not None:
+                    told_s = told_s + Z_all[:, :, some_loc].transpose(0, 2, 1) @ E_pad.transpose(0, 2, 1)
                 g_u = (under @ G_mat).reshape(-1, S, a.shape[1]).swapaxes(0, 1)
-                if E_pad is not None:
-                    gz_u = (under @ G_z).reshape(-1, S, E_pad.shape[2]).swapaxes(0, 1)
-                    g_u = g_u + gz_u @ E_pad.transpose(0, 2, 1)
                 s_u = (under @ sums).reshape(-1, S, 1 + self.q).swapaxes(0, 1)
                 Ag = g_u @ A
-                if E_pad is not None:
-                    told_eff = told_s[None, :, :] + Z_all[:, :, some_loc].transpose(0, 2, 1) @ E_pad.transpose(0, 2, 1)
-                    alike_s = np.einsum("sij,sij->si", Ag, told_eff)
-                    last_s = Ag[:, :, -1] * told_s[:, -1]
-                    pred_s = np.einsum("sij,sjr->sir", told_eff[:, :, :-1], a[:, :-1])
-                    var_s = np.einsum("sij,sij->si", told_eff @ A, told_eff)
-                else:
-                    alike_s = np.einsum("sij,ij->si", Ag, told_s)
-                    last_s = Ag[:, :, -1] * told_s[:, -1]
-                    pred_s = told_s[:, :-1] @ a[:, :-1]
-                    var_s = np.einsum("sij,ij->si", told_s @ A, told_s)
+                alike_s = np.einsum("sij,sij->si", Ag, np.broadcast_to(told_s, Ag.shape))
+                last_s = Ag[:, :, -1] * told_s[:, :, -1]
+                pred_s = told_s[:, :, :-1] @ a[:, :-1]
+                var_s = np.einsum("sij,sij->si", told_s @ A, np.broadcast_to(told_s, Ag.shape))
                 own_s = 1 / np.maximum(s_u[:, :, 0] - np.einsum("sij,sij->si", g_u, Ag), f(1e-6) * s_u[:, :, 0] + f(1e-30))
                 shift = s_u[:, :, 1:] * own_s[:, :, None]
                 b_out[some_glob] -= ((pred_s - shift * (alike_s - last_s)[:, :, None]) * size[:, some_glob, None]).transpose(1, 2, 0) * error[some_glob, None]
                 v_out[some_glob] *= left_var(var_s + np.square(alike_s) * own_s, some_loc, some_glob)
         return b_out, np.maximum(v_out, self.floor[:, None].astype(f))
+
+    def unchanged_among(self, on: Forest, t: np.ndarray, X: np.ndarray, gain: np.ndarray, noise, ridge: np.ndarray) -> np.ndarray:
+        """Votes of the leaves that tell what donors have in common (draws x leaves): a tree has as many as it has populations, its leaves share them alike, times the probability that a leaf is part of
+        no population that changed. (Where zero is sought a leaf that few donors have has less to say. Here it must not: what changed most is just what the donors of one group lack.)
+        One likelihood holds what donors have in common and what changed. Effects t are X' beta, plus noise of one variance, plus changes: over all ways to cut a tree, every population changed with the
+        probability it has in the test, and then all its parts by the same logarithm (gain: in units of their errors), beforehand of the size of one e-fold. beta is normal beforehand (ridge), and zero
+        (the last row, which is gain) may lie anywhere. Which populations changed given beta (expectation), and beta given that (maximisation: a regression in which of a population that changed only
+        counts what its parts say against each other) take turns (Dempster, Laird and Rubin 1977). The likelihood never falls, so nothing swings. The first turn has nothing in common: whatever can be a
+        change is one."""
+        f, votes, ridge = t.dtype.type, self.votes[on.tips].astype(t.dtype), ridge * on.T
+        sums = on.sums(np.concatenate([gain[:, None], t, X], axis=1).transpose(2, 0, 1) * (votes * gain).T[:, :, None]).transpose(1, 2, 0)
+        P, T, Y = sums[:, 0], sums[:, 1:1 + self.q], sums[:, 1 + self.q:]                            # of every node: how much is known of its change, what its effect is, and what it has in common
+        X64, t64, v64 = X.astype(np.float64), t.astype(np.float64), votes.astype(np.float64)
+        M, y = (m @ x.transpose(0, 2, 1) for m, x in ((X64 * v64, X64), (X64 * v64, t64)))
+        n_arr = np.broadcast_to(np.asarray(noise, dtype=t.dtype), (len(t), 1))
+        per_draw_noise = True
+        base, half, less = f(-0.5 * self.q) * np.log1p(P / n_arr), f(0.5) / (n_arr * (n_arr + P)), 1 / (n_arr + P)
+        same, live, beta = np.empty((on.V, len(t)), dtype=t.dtype), np.arange(len(t)), np.zeros((*X.shape[:2], self.q), dtype=np.float64)
+        kind = np.finfo(t.dtype)
+        least = float(kind.eps * votes.sum())                        # beta stands still if it moves effects by less than the root of what numbers can tell, in units of an error
+        for _ in range(10 ** 5):                                     # five turns for half of the random studies, some hundred for a few; the end of the range is never seen
+            lbf = base + half * np.square(T - beta.astype(t.dtype).transpose(0, 2, 1) @ Y).sum(axis=1)
+            stays, moves = on.chances(lbf.T)
+            same[:, live], moves = stays, moves.T * less
+            Z64 = Y.astype(np.float64) * moves.astype(np.float64)[:, None]
+            A, a = M - Z64 @ Y.astype(np.float64).transpose(0, 2, 1), y - Z64 @ T.astype(np.float64).transpose(0, 2, 1)
+            # of zero a population that changed says next to nothing: written as what is left, not as a difference of large numbers
+            left = (stays.T + n_arr * moves).astype(np.float64)[:, None]
+            A[:, -1] = A[:, :, -1] = (left @ Y.astype(np.float64).transpose(0, 2, 1))[:, 0]
+            a[:, -1] = (left @ T.astype(np.float64).transpose(0, 2, 1))[:, 0]
+            A[:, -1, -1] = np.maximum(A[:, -1, -1], 1e-30)
+            step = np.linalg.solve(A + ridge, a) - beta
+            going = (step * (M @ step)).sum(axis=(1, 2)) > least
+            if not going.any():
+                break
+            live, beta, P, T, Y, M, y, base, half, less = (arr[going] for arr in (live, beta + step, P, T, Y, M, y, base, half, less))
+            if per_draw_noise:
+                n_arr = n_arr[going]
+        return np.maximum(on.over(same).T, kind.tiny / kind.eps) * votes                             # never nothing at all: if everything changed for sure, zero still has to lie somewhere
 
     def effects(self, draw: tuple | None = None, torch_dev=None, use_f32: bool = False):
         """Effects of the contrasts (nodes x contrasts x draws) from the zero of the bulk; their size squared, over their variance (nodes x draws); this variance; its degrees of freedom; the zero."""
@@ -692,56 +886,6 @@ class Abundance:
         shrunk = v / (v + self.known[:, None].astype(f) * f(size))
         return f(0.5) * (f(self.q) * np.log(shrunk) + (nu + f(self.q)) * np.log((nu + t2) / (nu + t2 * shrunk)))
 
-    def posterior(self, lbf: np.ndarray, p, trust: np.ndarray | None = None, learn: bool = False, effect: np.ndarray | None = None, logs: bool = True):
-        """Every leaf's probability that nothing changed, averaged over the resolutions of its tree (leaves x draws), and the log evidence of the trees; with effect also the change that is to be
-        expected. p: probability of a change, of every node beforehand. trust: power of the evidence below a merger; learn: read it from these draws and write it there. logs: reckon in logarithms;
-        plain numbers are faster, and do where nothing changed. Where they do not, because some evidence is too large for them, logarithms take over."""
-        with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
-            u, W, e = self._recursion(lbf, p, trust, learn, effect, logs)
-        large = np.flatnonzero(~np.isfinite(W.sum(axis=0)))
-        if not logs and len(large):
-            if learn:
-                return self.posterior(lbf, p, trust, learn, effect)
-            u[:, large], W[:, large], _ = self._recursion(lbf[:, large], p, trust, learn, None, True)
-        return u, W, e
-
-    def _recursion(self, lbf: np.ndarray, p, trust: np.ndarray | None, learn: bool, effect: np.ndarray | None, logs: bool):
-        f, V, n = lbf.dtype.type, self.V, lbf.shape[1]
-        if logs:
-            plus, times, over, of, log = (lambda a, b: np.maximum(a, b) + np.log1p(np.exp(-np.abs(a - b)))), np.add, (lambda a, b: np.exp(a - b)), np.log, (lambda a: a)
-        else:
-            plus, times, over, of, log, lbf = np.add, np.multiply, np.divide, (lambda a: a), np.log, np.exp(lbf)
-        const = lambda a: of(a).astype(f)
-        same, stop, go = const(1 - p), const(self.stop[:, None]), const(1 - self.stop[:, None])
-        W, here = np.empty((V + self.T, n), dtype=f), np.ones((V, n), dtype=f)
-        W[:V] = F = plus(same, times(const(p), lbf))
-        for node, i, j in self.up:
-            a, b = W[i], W[j]
-            both = times(a, b)
-            if learn:                                                # how much of the evidence of both sides they do not have in common
-                apart = log(a).var(axis=1) + log(b).var(axis=1)
-                trust[node] = 1 - np.clip((log(both).var(axis=1) - apart) / np.maximum(apart, 1e-30), 0.0, 1.0)
-            if trust is not None:                                    # the product is evidence if they have nothing in common, and the mean whatever they have in common
-                r = trust[node][:, None]
-                both = plus(times(const(r), both), times(const((1 - r) / 2), plus(a, b)))
-            root = node >= V
-            W[node[root]], node, both = both[root], node[~root], both[~root]
-            if len(node):
-                one = times(stop[node], F[node])
-                W[node] = all_ = plus(one, times(go[node], both))
-                here[node] = over(one, all_)
-        same = over(same, F)
-        open_, u = np.ones((V + self.T, n), dtype=f), np.zeros((V + self.T, n), dtype=f)
-        e = None if effect is None else np.zeros((V + self.T, n), dtype=f)
-        for v in self.down:
-            q = self.parent[v]
-            left = open_[q]
-            at = left * here[v]
-            open_[v], u[v] = left - at, u[q] + at * same[v]
-            if effect is not None:
-                e[v] = e[q] + at * (1 - same[v]) * effect[v]
-        return u[self.leaves], log(W[V:]), None if effect is None else e[self.leaves]
-
     def unchanged(self, t2: np.ndarray, v: np.ndarray, nu: np.ndarray, trusts: list, logs: bool) -> np.ndarray:
         """The probability that nothing changed in a leaf, averaged over the sizes that changes may have."""
         got = [self.posterior(self.evidence(t2, v, nu, size), self.lone, trust, logs=logs)[:2] for size, trust in zip(SIZES, trusts)]
@@ -762,11 +906,9 @@ class Abundance:
         draws = int(draws) if whole else math.ceil(400 * (1 - level) / level)                        # a p-value of alpha has a standard error of alpha / 20
         at, D, rng, watched = leaf + self.first[:-1], self.D, np.random.default_rng(seed), self.watched
         # samples that belong together have one sign for what they have left, but what is lent to them for what was fitted away is chance of each: with one sign it would be fitted away once more
-        signs = lambda unit: rng.choice(_WEBB, size=(draws, unit.max() + 1)).astype(np.float64)[:, unit].T
-        drawn = signs(self.unit), signs(np.arange(D)), rng.choice(D, size=draws, p=self.lends)
         most = int(np.clip(2 ** 25 // (self.V * D), 8, AT_ONCE))     # memory
-        pieces = [tuple(a[..., k:k + most] for a in drawn) for k in range(0, draws, most)]
-        pilot = pieces[:-(-PILOT // most)]
+        pieces = _batches(rng, self.unit, self.lends, draws, most)
+        pilot = [p.read(self.unit) for p in pieces[:-(-PILOT // most)]]
 
         def lowest(found):
             _, t2, v, nu, _ = found
@@ -796,7 +938,7 @@ class Abundance:
                 told32 = g["told"].astype(np.float32)
                 g["f32"] = {
                     "left": g["left"].astype(np.float32), "told": told32, "basis": g["basis"].astype(np.float32),
-                    "untold": g["untold"].astype(np.float32), "pairs": pairs(told32[:, g["node_to_g"][g["at"]]]),
+                    "untold": g["untold"].astype(np.float32),
                     "shares": g["shares"].astype(np.float32),
                     "under_loc": [(sg, sl, u.astype(np.float32)) for sg, sl, u in g["under_loc"]],
                 }
@@ -804,7 +946,7 @@ class Abundance:
             # Exact alpha early-stop: stop ONLY if even the minimum cell log-odds cannot reach p <= alpha (either tanh(smin/2 + 1e-6) > alpha OR undercut >= alpha * draws)!
             smin = float(statistic.min())
             for part in (1,) if whole else (8, 4, 2, 1):
-                low += pool.map(lambda draw: lowest(read_f32(draw)), pieces[len(low):-(-len(pieces) // part)])
+                low += pool.map(lambda draw: lowest(read_f32(draw.read(self.unit))), pieces[len(low):-(-len(pieces) // part)])
                 self.low = np.sort(np.concatenate(low).astype(np.float64))
                 if math.tanh(smin / 2.0 + 1e-6) > float(alpha) or self.undercut(smin) >= float(alpha) * draws:
                     break
@@ -849,7 +991,7 @@ class Abundance:
             size[s] = np.maximum(((size[s] * deg) @ U / (1 + lam)) @ U.T / deg, 0)
         scale, error = (self.per_unit if self.q == 1 else 1.0), np.sqrt(v[at, 0] / self.known[at])
         signed = self.q == 1
-        return signed * effect * scale, size * scale, signed * b[at, 0, 0] * scale, signed * error * scale, zero[:, 0] * scale
+        return signed * effect * scale, size * abs(scale), signed * b[at, 0, 0] * scale, signed * error * abs(scale), zero[:, 0] * scale
 
 
 @dataclass

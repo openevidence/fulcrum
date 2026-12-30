@@ -64,6 +64,7 @@ def write_synthetic_pbx(
     xy: np.ndarray | None = None,
     meta: dict | None = None,
     cell_codec: int = _pbx.CODEC_NONE,
+    extra_blocks: dict[str, np.ndarray] | None = None,
 ) -> Path:
     """Minimal self-contained PBX v1 writer for unit tests (supports deflate-raw gene shards + cell chunks)."""
     X_csr = X.tocsr().astype(np.float32)
@@ -167,6 +168,9 @@ def write_synthetic_pbx(
         c_crc.append(zlib.crc32(packed) & 0xFFFFFFFF)
         payloads.append(packed); cur += len(packed)
 
+    for bname, barr in (extra_blocks or {}).items():
+        arr_f = np.ascontiguousarray(barr, dtype=np.float32)
+        add_block(bname, "dense", [(bname.split("/")[-1], "f32", list(arr_f.shape), None, arr_f.tobytes())])
     directory = {
         "format": "pbx",
         "version": 1,
@@ -270,7 +274,7 @@ def test_pbx_multi_file_list_and_gene_alignment_bit_exact(tmp_path):
         var=pd.DataFrame({"gene_name": genes}, index=genes),
         obsm={"X_latent": Z},
     )
-    r_list = fl.fit([p1, p2], sample_key="donor", design="~ condition", contrast="condition", test_intrinsic=True, seed=0)
+    r_list = fl.fit([p1, p2], sample_key="donor", design="~ condition", contrast="condition", test_intrinsic=True, allow_separate_latents=True, seed=0)
     r_ref = fl.fit(a_ref, sample_key="donor", design="~ condition", contrast="condition", use_rep="X_latent", test_intrinsic=True, seed=0)
 
     assert int((r_list.da_sig != r_ref.da_sig).sum()) == 0
@@ -370,3 +374,131 @@ def test_pbx_strips_seven_held_back_legacy_blocks_and_preserves_nan(tmp_path):
     trunc.write_bytes(p.read_bytes()[:-16])
     with pytest.raises(ValueError, match="Truncated"):
         fl.read_pbx(trunc)
+
+
+
+def test_pbx_td365_hostile_fuzzer(tmp_path):
+    """Hostile PBX fuzzer: 0x80000005 uint32 overflow shapes, truncated EOF, held-back variants + meta.tools.rheon, and 0xff bytes."""
+    from fulcrum._pbx import _decode_array, PbxError, PbxReader
+    from fulcrum.api import _compute_input_sha256
+
+    # 1. Hostile uint32 overflow / negative / OOB / bad-UTF8 array specs raise clean PbxError
+    with pytest.raises(PbxError):
+        _decode_array(b"\x00" * 16, {"name": "evil", "dtype": "f32", "shape": [0x80000005, 2], "at": 0, "bytes": 16})
+    with pytest.raises(PbxError):
+        _decode_array(b"\x00" * 16, {"name": "neg", "dtype": "f32", "shape": [-1, 4], "at": 0, "bytes": 16})
+    with pytest.raises(PbxError):
+        _decode_array(b"\x00" * 8, {"name": "oob", "dtype": "f32", "shape": [4], "at": 4, "bytes": 16})
+    with pytest.raises(PbxError):
+        _decode_array(b"\xff\xfe\xff", {"name": "badutf", "dtype": "utf8", "shape": [1], "at": 0, "bytes": 3})
+
+    # 2. Valid synthetic PBX containing cell/-prefixed & unprefixed held-back blocks + meta.tools.rheon:
+    #    verify clean stripping AND verify every truncated EOF raises clean PbxError!
+    rng = np.random.default_rng(365)
+    X = sp.csr_matrix(rng.poisson(1.0, (24, 12)).astype(np.float32))
+    Z = rng.normal(size=(24, 4)).astype(np.float32)
+    p = tmp_path / "hostile_meta.pbx"
+    write_synthetic_pbx(
+        p, X,
+        gene_names=[f"G{i}" for i in range(12)],
+        obs={"sample": np.array([f"S{i % 4}" for i in range(24)])},
+        latent=Z,
+        meta={"tools": {"rheon": {"version": "0.1"}, "kept_tool": {"ok": 1}}, "flow": {"k": 1}},
+        extra_blocks={
+            "pseudotime": np.linspace(0, 1, 24).astype(np.float32),
+            "cell/flow": np.zeros((24, 2), dtype=np.float32),
+            "cell/rheon_vec": np.ones(24, dtype=np.float32),
+        },
+    )
+    with PbxReader(p) as r:
+        assert "pseudotime" not in r.blocks and "cell/flow" not in r.blocks and "cell/rheon_vec" not in r.blocks
+        assert "flow" not in r.meta
+        assert "rheon" not in r.meta.get("tools", {})
+        assert "kept_tool" in r.meta.get("tools", {})
+        X_back = r.read_counts_csr()
+        chunks = list(r.iter_cell_chunks())
+        assert chunks and all(c[2].dtype == np.int64 for c in chunks)
+        assert X_back.nnz == X.nnz
+
+    raw = p.read_bytes()
+    for cut in (0, 16, 40, 80, len(raw) - 1, len(raw) - 24):
+        pt_f = tmp_path / f"trunc_{cut}.pbx"
+        pt_f.write_bytes(raw[:cut])
+        with pytest.raises(PbxError):
+            with PbxReader(pt_f) as r:
+                r.read_counts_csr()
+
+    # 3. Raw 0xff bytes in sample_ids & labels never crash _compute_input_sha256
+    s_bytes = np.array([b"\xff\xfeS0", b"\x80\xffS1"] * 12, dtype=object)
+    l_bytes = np.array([b"\xffT0", b"\xfeT1"] * 12, dtype=object)
+    h1 = _compute_input_sha256(Z, s_bytes, "~ cond", "cond", X, 0, 0.05, "auto", None, labels=l_bytes)
+    h2 = _compute_input_sha256(Z, s_bytes, "~ cond", "cond", X, 0, 0.05, "auto", None, labels=l_bytes)
+    assert len(h1) == 64 and h1 == h2
+
+
+def test_pbx_td370_multi_file_latent_guard_and_duplicate_genes(tmp_path):
+    """TD-370: default multi-file .pbx drops unaligned per-file latents + warns for joint PCA; duplicate gene/name and pre-alloc DoS raise PbxError."""
+    from fulcrum._pbx import PbxError, PbxReader, _decompress
+
+    Z, X, genes, obs = _make_cohort(seed=370, D=8, G=40, n_per=40)
+    mid = 4 * 40
+    p1 = write_synthetic_pbx(tmp_path / "s1.pbx", X[:mid], genes, {k: v[:mid] for k, v in obs.items()}, latent=Z[:mid])
+    p2 = write_synthetic_pbx(tmp_path / "s2.pbx", X[mid:], genes, {k: v[mid:] for k, v in obs.items()}, latent=Z[mid:])
+
+    # 1. Default allow_separate_latents=False emits UserWarning and drops X_latent/X_pca so fit() builds joint PCA
+    with pytest.warns(UserWarning, match="separate studies"):
+        a_cat = fl.read_pbx([p1, p2], as_anndata=True)
+    assert "X_latent" not in a_cat.obsm and "X_pca" not in a_cat.obsm
+    with pytest.warns(UserWarning, match="separate studies"):
+        r_joint = fl.fit([p1, p2], sample_key="donor", design="~ condition", contrast="condition", test_intrinsic=False, seed=0)
+    assert len(r_joint.da_fdr) == len(Z)
+
+    # 2. Explicit allow_separate_latents=True preserves pre-aligned X_latent without warning
+    a_opt = fl.read_pbx([p1, p2], as_anndata=True, allow_separate_latents=True)
+    assert "X_latent" in a_opt.obsm and a_opt.obsm["X_latent"].shape == Z.shape
+
+    # 3. Duplicate gene/name inside a single .pbx raises clean PbxError
+    dup_genes = list(genes)
+    dup_genes[1] = dup_genes[0]
+    p_dup = write_synthetic_pbx(tmp_path / "dup.pbx", X[:20], dup_genes, {k: v[:20] for k, v in obs.items()}, latent=Z[:20])
+    with pytest.raises(PbxError, match="Duplicate gene/name"):
+        fl.read_pbx(p_dup, as_anndata=True)
+
+    # 4. Pre-alloc DoS guards: zip-bomb raw_size & impossible chunk nnz > raw // (width + 1) raise PbxError before allocating
+    with pytest.raises(PbxError, match="raw_size"):
+        _decompress(b"\x03\x00", _pbx.CODEC_DEFLATE, 10**12)
+    with PbxReader(p1) as r:
+        r.directory["counts"]["cells"]["values"][0] = 10**12
+        with pytest.raises(PbxError, match="nnz"):
+            r.read_counts_csr()
+
+
+def test_pbx_separate_per_donor_pca_files_match_no_latent_joint_pca(tmp_path):
+    """Per-donor .pbx files carrying independent per-file PCAs (unaligned bases) drop X_latent by default with UserWarning and match latent=None bit-for-bit."""
+    rng = np.random.default_rng(707)
+    D, per, G = 8, 50, 80
+    genes = [f"G{i}" for i in range(G)]
+    base_a = rng.gamma(1.5, 1.0, G)
+    base_b = base_a.copy()
+    base_b[:15] *= 4.0
+    files_lat, files_nolat = [], []
+    for d in range(D):
+        cond = "B" if d >= D // 2 else "A"
+        n0 = 35 if cond == "B" else 20
+        n1 = per - n0
+        Xd = np.vstack([rng.poisson(base_a, (n0, G)), rng.poisson(base_b, (n1, G))]).astype(np.float32)
+        Xc = sp.csr_matrix(Xd)
+        # Deliberately rotate/scramble each donor's independent local PCA basis!
+        Q, _ = np.linalg.qr(rng.normal(size=(8, 8)))
+        loc_pca = (fl._pbx.compute_sparse_pca(Xc, n_comps=8) @ Q).astype(np.float32)
+        obs_d = {"donor": np.full(per, f"D{d}"), "cond": np.full(per, cond)}
+        files_lat.append(write_synthetic_pbx(tmp_path / f"D{d}_lat.pbx", Xc, genes, obs_d, latent=loc_pca))
+        files_nolat.append(write_synthetic_pbx(tmp_path / f"D{d}_nolat.pbx", Xc, genes, obs_d, latent=None))
+
+    with pytest.warns(UserWarning, match="separate studies"):
+        r_lat = fl.fit(files_lat, sample_key="donor", design="~ cond", contrast="cond", test_intrinsic=False, seed=0)
+    r_nolat = fl.fit(files_nolat, sample_key="donor", design="~ cond", contrast="cond", test_intrinsic=False, seed=0)
+
+    assert int((r_lat.da_sig != r_nolat.da_sig).sum()) == 0
+    assert float(np.max(np.abs(r_lat.da_fdr - r_nolat.da_fdr))) == 0.0
+    assert float(np.max(np.abs(r_lat.da_lfc - r_nolat.da_lfc))) == 0.0

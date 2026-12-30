@@ -1,7 +1,9 @@
 # cython: language_level=3, wraparound=False
-"""Inner loops for the row stream. All buffers are supplied by the caller."""
+"""Inner loops for the row stream, and for the trees of abundance. All buffers are supplied by the caller."""
 import cython
+from libc.math cimport frexp, ldexp
 from libc.stdint cimport int16_t, int32_t, int64_t, uint8_t, uint64_t
+from libc.string cimport memcpy
 
 
 ctypedef fused Count:
@@ -230,3 +232,106 @@ def noise(const Count[::1] x, const Index[::1] ids, const int64_t[::1] ptr,
                 b += d * weight[j]
             row[i] = covariance(a, b)
     return high
+
+
+ctypedef fused Real:
+    float
+    double
+
+
+cdef inline double scaled(double x, double power) noexcept nogil:
+    """ldexp(x, power), guarded against NaN and 32-bit int overflow for extreme evidence."""
+    cdef uint64_t bits
+    cdef double two
+    if not (power <= 1023.):
+        return x * power
+    if power < -2100.:
+        return 0.0 * x
+    if power < -1022.:
+        return ldexp(x, <int>power)
+    bits = <uint64_t>(1023 + <int64_t>power) << 52
+    memcpy(&two, &bits, 8)
+    return x * two
+
+
+cdef inline double split(double x, double *power) noexcept nogil:
+    """frexp(x) of a positive number; its exponent is added to power (guarded for subnormals/Inf/NaN)."""
+    cdef uint64_t bits, exp_bits
+    cdef int more
+    memcpy(&bits, &x, 8)
+    exp_bits = (bits >> 52) & <uint64_t>0x7FF
+    if exp_bits == 0x7FF:
+        return x
+    if exp_bits == 0 or (bits >> 63):
+        x = frexp(x, &more)
+        power[0] += more
+        return x
+    power[0] += <double>(<int64_t>exp_bits - 1022)
+    bits = (bits & <uint64_t>0x000FFFFFFFFFFFFF) | (<uint64_t>1022 << 52)
+    memcpy(&x, &bits, 8)
+    return x
+
+
+@cython.cdivision(True)
+def chances(const double[:, ::1] grew, const double[:, ::1] power, const double[::1] alone, const double[::1] go,
+            const int64_t[::1] left, const int64_t[::1] right, const int64_t[::1] up, double[:, ::1] room, Real[:, ::1] stays, Real[:, ::1] moves):
+    """abundance.Forest.chances in the same order of operations: nodes by height and the roots last, as many draws at a time as fit in a quarter of the width of room."""
+    cdef Py_ssize_t V = grew.shape[0], R = room.shape[0], S = grew.shape[1], wide = room.shape[1] // 4, first = 0, n, v, s
+    if (
+        R < V
+        or power.shape[0] < V or power.shape[1] < S
+        or alone.shape[0] < V or go.shape[0] < V
+        or left.shape[0] < V or right.shape[0] < V or up.shape[0] < V
+        or stays.shape[0] < V or stays.shape[1] < S
+        or moves.shape[0] < V or moves.shape[1] < S
+        or (V > 0 and S > 0 and wide < 1)
+    ):
+        raise ValueError("Invalid buffer dimensions for chances()")
+    if V == 0 or S == 0:
+        return
+    for v in range(V):
+        if left[v] < 0 or left[v] >= R or right[v] < 0 or right[v] >= R or up[v] < 0 or up[v] >= R:
+            raise IndexError("Tree node index out of bounds in chances()")
+    cdef double here, over, both, top, p, r
+    cdef const double *g
+    cdef const double *e
+    cdef Real *y
+    cdef Real *z
+    cdef double *own
+    cdef double *a
+    cdef double *b
+    cdef double *k
+    cdef double *x
+    cdef double *above
+    with nogil:
+        while first < S:
+            n = min(wide, S - first)
+            for v in range(V):
+                own, a, b, p, r = &room[v, 0], &room[left[v], 0], &room[right[v], 0], alone[v], go[v]
+                k, x, g, e = own + wide, own + 2 * wide, &grew[v, first], &power[v, first]
+                for s in range(n):
+                    x[s] = scaled(1., -e[s]) + g[s]
+                if r == 0.:
+                    for s in range(n):
+                        own[s] = p * x[s]
+                        k[s] = e[s]
+                else:
+                    for s in range(n):
+                        both = a[wide + s] + b[wide + s]
+                        top = both if both > e[s] else e[s]
+                        k[s] = top
+                        own[s] = split(scaled(p * x[s], e[s] - top) + scaled(a[s] * b[s] * r, both - top), &k[s])
+            for v in range(V, R):
+                for s in range(n):
+                    room[v, 3 * wide + s] = 1.
+            for v in range(V - 1, -1, -1):
+                own, above, p = &room[v, 0], &room[up[v], 3 * wide], alone[v]
+                k, x, g, e, y, z = own + wide, own + 2 * wide, &grew[v, first], &power[v, first], &stays[v, first], &moves[v, first]
+                for s in range(n):
+                    here = scaled(p * x[s] / own[s], e[s] - k[s])
+                    over = above[s]
+                    own[3 * wide + s] = over * (1. - here)
+                    here = here * over / x[s]
+                    y[s] = <Real>scaled(here, -e[s])
+                    z[s] = <Real>(here * g[s])
+            first += wide
