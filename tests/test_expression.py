@@ -760,3 +760,84 @@ def test_in_rows_unsorted_int32_does_not_mutate_caller():
     assert out.has_sorted_indices
     assert not X.has_sorted_indices
     np.testing.assert_array_equal(X.indices, orig_indices)
+
+
+def test_multidof_sums_chebyshev_accuracy_and_rank_deficient_fs_stability():
+    """Multi-DOF sums() matches exact float64 log-BF sums accurately up to q=10, and Table._diag_pair stays O(1) when Fs is rank-deficient."""
+    rng = np.random.default_rng(0)
+    for q_dim in (1, 2, 3, 5, 10):
+        G, nu = 500, 50.0
+        share = G ** -0.5
+        r = np.outer(np.array([0.25, 1.0, 4.0]), rng.uniform(0.1, 20.0, size=G))
+        t2 = (q_dim * rng.f(q_dim, nu, size=(12, G))).astype(np.float32)
+        q_mat = 1.0 + r
+        z = t2.astype(np.float64) / (t2.astype(np.float64) + nu)
+        exact = np.empty((len(q_mat), len(t2)), dtype=np.float64)
+        lo, stay = np.log(share / (1.0 - share)), np.log1p(-share)
+        for k in range(len(q_mat)):
+            y = ex.log_bayes_factor(z, q_mat[k][None, :], nu, q_dim=q_dim) + lo
+            exact[k] = (np.maximum(y, 0.0) + np.log1p(np.exp(-np.abs(y))) + stay).sum(axis=1)
+        got = ex.sums(t2.copy(), r, nu, share, q_dim=q_dim)
+        assert float(np.max(np.abs(got - exact))) / G < 1e-4
+
+    # Rank-1 Fs (one arm occupies disjoint leaves while remaining two share a leaf) stays O(1) and finite
+    D, G = 12, 80
+    g = np.array([0] * 4 + [1] * 4 + [2] * 4)
+    rng2 = np.random.default_rng(123)
+    C = rng2.poisson(25, size=(D, G)).astype(np.float64)
+    T = C.sum(axis=1)
+    held = np.zeros((5, D), dtype=np.float64)
+    held[0, :8] = T[:8]
+    for i in range(4):
+        held[1 + i, 8 + i] = T[8 + i]
+    profile = np.zeros((5, G), dtype=np.float64)
+    profile[0] = C[:8].sum(axis=0)
+    for i in range(4):
+        profile[1 + i] = C[8 + i]
+    Xt = np.column_stack([(g == 1).astype(float), (g == 2).astype(float)])
+    xc = Xt - Xt.mean(axis=0, keepdims=True)
+    uc, _, _ = np.linalg.svd(xc, full_matrices=False)
+    x_w = uc * np.sqrt(D / 4.0)
+    refs = ex.References(x_w, np.zeros(D, dtype=int), 0.05, np.random.default_rng(0))
+    tbl = ex.Table(C, profile, held, C.sum(axis=0), C.sum(axis=0), np.ones((D, 1)), x_w, refs, np.arange(G))
+    assert tbl.sets > 0
+    assert float(np.max(np.abs(tbl._W_along))) < 20.0
+    assert float(np.max(np.abs(tbl._W_beyond))) < 20.0
+    st = tbl.statistics()
+    assert np.all(np.isfinite(st[tbl.good]))
+
+
+def test_multidof_statetest_exact_coding_invariance():
+    """Unbalanced 3-group StateTest gives identical state_fdr and state_sig across Treatment(A), Treatment(C), Sum, and Helmert coding."""
+    import fulcrum as fl
+    import pandas as pd
+
+    rng = np.random.default_rng(7)
+    D, n_per = 15, 80
+    g = np.array(["A"] * 3 + ["B"] * 5 + ["C"] * 7)
+    donor = np.repeat(np.arange(D), n_per)
+    N = len(donor)
+    Z = rng.normal(0.0, 1.0, size=(N, 8)).astype(np.float32)
+    Z[N // 2 :, 0] += 5.0
+    X_cnt = rng.poisson(1.5, size=(N, 100)).astype(np.float32)
+    mask = (np.arange(N) >= N // 2) & (g[donor] == "C")
+    X_cnt[mask, :15] = rng.poisson(6.0, size=(int(mask.sum()), 15))
+    X_csr = sp.csr_matrix(X_cnt)
+    meta = pd.DataFrame({"sample": np.arange(D), "group": g}).set_index("sample")
+
+    terms = [
+        'C(group, Treatment(reference="A"))',
+        'C(group, Treatment(reference="C"))',
+        "C(group, Sum)",
+        "C(group, Helmert)",
+    ]
+    results = [
+        fl.fit_arrays(Z, donor, meta, design=f"~ {t}", contrast=t, X_expr=X_csr, test_intrinsic=True, seed=0, align="none")
+        for t in terms
+    ]
+    ref = results[0]
+    assert int(ref.state_sig.sum()) > 0
+    for other in results[1:]:
+        assert int(np.sum(ref.state_sig != other.state_sig)) == 0
+        assert float(np.max(np.abs(ref.state_fdr - other.state_fdr))) == 0.0
+        assert float(np.max(np.abs(ref.state_score - other.state_score))) < 1e-5

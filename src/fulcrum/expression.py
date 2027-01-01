@@ -33,10 +33,10 @@ from dataclasses import dataclass
 import numpy as np
 import pandas as pd
 import scipy.sparse as sp
-from scipy.linalg import eigh as gen_eigh, solve_triangular
+from scipy.linalg import solve_triangular
 from scipy.linalg.blas import ssyrk
 from scipy.optimize import nnls
-from scipy.special import digamma, expit, fdtr, fdtri, polygamma, stdtr, stdtrit
+from scipy.special import chdtri, digamma, expit, fdtr, fdtri, ndtr, polygamma, stdtr, stdtrit
 
 from .calibration import StratifiedPermutationStream, exact_permutation_space_info
 from .depth import lots, totals
@@ -139,6 +139,9 @@ class References:
                 proj_w = proj_rng.standard_normal(self.q)
                 h_base = x @ proj_w
                 h_dealt = dealt @ proj_w if n_ref > 0 else np.empty((0, D), dtype=np.float64)
+                h_scale = max(float(np.ptp(h_base)) if D else 0.0, 1.0)
+                h_base = np.round(h_base / h_scale, 9)
+                h_dealt = np.round(h_dealt / h_scale, 9) if n_ref > 0 else h_dealt
                 str_step = float(np.ptp(h_base)) + 10.0 if D else 10.0
                 str_off = str_i32.astype(np.float64) * str_step
                 h_base_s = h_base + str_off
@@ -542,7 +545,7 @@ class Table:
 
             def _diag_pair(Bas):
                 W_out = np.empty((S_n, q_d, D), dtype=f)
-                lam_out = np.empty((S_n, q_d), dtype=f)
+                mu_out = np.empty((S_n, q_d), dtype=f)
                 tr_f_arr = np.empty(S_n, dtype=np.float64)
                 tr_a_arr = np.empty(S_n, dtype=np.float64)
                 for s_i in range(S_n):
@@ -550,14 +553,18 @@ class Table:
                     BtF = Bs.T @ F_perp
                     Fs = (Bs.T * r_inv) @ Bs - BtF @ BtF.T
                     As = (Bs.T * each) @ Bs
-                    Fs = 0.5 * (Fs + Fs.T) + 1e-12 * np.eye(q_d)
+                    Fs = 0.5 * (Fs + Fs.T)
                     As = 0.5 * (As + As.T)
-                    evals, evecs = gen_eigh(As, Fs)
-                    W_out[s_i] = (Bs @ evecs).T.astype(f)                      # (q, D)
-                    lam_out[s_i] = np.maximum(evals, 0.0).astype(f)
-                    tr_f_arr[s_i] = float(np.trace(Fs)) / q_d
+                    # Whiten guaranteed-SPD As (each >= v_floor) rather than PSD Fs, keeping W_out O(1) even when Fs is singular/zero.
+                    ev_a, U_a = np.linalg.eigh(As)
+                    A_ih = (U_a / np.sqrt(np.maximum(ev_a, 1e-30))) @ U_a.T
+                    M_f = A_ih @ Fs @ A_ih
+                    mu_f, U_f = np.linalg.eigh(0.5 * (M_f + M_f.T))
+                    W_out[s_i] = (Bs @ (A_ih @ U_f)).T.astype(f)               # (q, D)
+                    mu_out[s_i] = np.maximum(mu_f, 0.0).astype(f)
+                    tr_f_arr[s_i] = max(float(np.trace(Fs)), 0.0) / q_d
                     tr_a_arr[s_i] = float(np.trace(As)) / q_d
-                return W_out, lam_out, np.column_stack([tr_f_arr, tr_a_arr])
+                return W_out, mu_out, np.column_stack([tr_f_arr, tr_a_arr])
 
             self._W_beyond, self.lam_beyond, var_bey = _diag_pair(E_D)
             self._W_along, self.lam_along, var_alo = _diag_pair(V_D)
@@ -728,10 +735,12 @@ class Table:
         nu_j = self.nu_s[j, None].astype(f)
         ratio *= free_j / nu_j
         ratio += f(self.d0) / nu_j
-        for W_mat, lam_mat in ((self._W_beyond[j], self.lam_beyond[j]), (self._W_along[j], self.lam_along[j])):
+        for W_mat, mu_mat in ((self._W_beyond[j], self.lam_beyond[j]), (self._W_along[j], self.lam_along[j])):
             Z = (W_mat.reshape(S_j * self.q, -1) @ Q).reshape(S_j, self.q, -1)
-            v = ratio[:, None, :] * (c_g[None, None, :] + lam_mat[:, :, None] * bm2_g[None, None, :])
-            np.maximum(v, c_g[None, None, :], out=v)
+            c_mu = mu_mat[:, :, None] * c_g[None, None, :]
+            v = ratio[:, None, :] * (c_mu + bm2_g[None, None, :])
+            np.maximum(v, c_mu, out=v)
+            np.maximum(v, f(1e-30), out=v)
             q_stat = (np.square(Z) / v).sum(axis=1)
             yield q_stat
 
@@ -956,7 +965,8 @@ def sums(t2: np.ndarray, r: np.ndarray, nu: float | np.ndarray, share: float, q_
             nu = float(nu_arr[0])
         else:
             return _row_sums(t2, r, nu_arr, share, q_dim=q_dim)
-    f, q, top = np.float32, 1 + r, (q_dim * NEAR ** 2) / (float(nu) + q_dim * NEAR ** 2)
+    near_q = NEAR ** 2 if q_dim == 1 else float(chdtri(q_dim, 2.0 * float(ndtr(-NEAR))))
+    f, q, top = np.float32, 1 + r, near_q / (float(nu) + near_q)
 
     def each(z, q):
         y = log_bayes_factor(z, q, nu, q_dim=q_dim) + math.log(share / (1 - share))
@@ -1403,7 +1413,8 @@ class StateTest:
         donor = np.asarray(donor)
         t_cols = [int(target)] if isinstance(target, (int, np.integer)) else [int(c) for c in target]
         order_of = lambda donor, n: np.lexsort((np.bincount(donor, totals(counts), n), np.bincount(donor, minlength=n)))
-        rank = np.argsort(order_of(donor, len(X)))
+        ord0 = order_of(donor, len(X))
+        rank = np.argsort(ord0)
         codes = lambda a: np.unique([rank[np.asarray(a) == v].min() for v in a], return_inverse=True)[1]
         X0 = np.delete(X, t_cols, axis=1)
         if len(t_cols) == 1:
@@ -1416,8 +1427,24 @@ class StateTest:
             xc = x_raw - x_raw.mean(axis=0, keepdims=True)
             uc, svc, _ = np.linalg.svd(xc, full_matrices=False)
             rk = int((svc > 1e-10 * max(float(svc[0]) if len(svc) else 0.0, 1e-30)).sum())
-            # Canonical O(q)-equivariant whitening scaled to variance 1/4 per column (matching a balanced 0/1 contrast!)
-            x = uc[:, :rk] * math.sqrt(len(x_raw) / 4.0) if rk > 0 else np.zeros((len(x_raw), 0), dtype=np.float64)
+            # Canonical GL(q)-invariant orthonormal basis via re-orthogonalized Gram-Schmidt on P[:, d] = U @ U[d] in cell-content order `ord0`
+            if rk > 0:
+                U = uc[:, :rk]
+                cols = []
+                for d in ord0:
+                    v = U @ U[d]
+                    for _ in range(2):
+                        for q_v in cols:
+                            v = v - float(q_v @ v) * q_v
+                    nrm = float(np.linalg.norm(v))
+                    if nrm > 1e-8:
+                        cols.append(v / nrm)
+                        if len(cols) == rk:
+                            break
+                Q_can = np.column_stack(cols) if len(cols) == rk else U
+                x = Q_can * math.sqrt(len(x_raw) / 4.0)
+            else:
+                x = np.zeros((len(x_raw), 0), dtype=np.float64)
             self.alpha, self.seed, self.per_unit = alpha, seed, math.log2(math.e)
             _const_in = lambda z: np.all(np.ptp(x[z > 0], axis=0) <= 1e-10)
         stratum, of_sample = np.zeros(len(x)) if strata is None else codes(strata), np.arange(len(x))
